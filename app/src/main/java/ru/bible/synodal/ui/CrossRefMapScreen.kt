@@ -2,6 +2,7 @@ package ru.bible.synodal.ui
 
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Color as AndroidColor
 import android.graphics.Paint
 import android.graphics.Path as AndroidPath
 import android.graphics.RectF
@@ -140,6 +141,38 @@ private data class SelectedNodeInfo(
     val isLoading: Boolean
 )
 
+/**
+ * Предрасчитанные плоские массивы координат и цветов:
+ * убирает все HashMap-запросы и аллокации при зуме и скролле.
+ */
+private class PreparedArcCoords(
+    val count: Int,
+    val fromKeys: IntArray,
+    val toKeys: IntArray,
+    val weights: IntArray,
+    val book1: ByteArray,
+    val book2: ByteArray,
+    val x1: FloatArray,
+    val x2: FloatArray,
+    val minX: FloatArray,
+    val maxX: FloatArray,
+    val rgb: IntArray,
+    val boost: FloatArray,
+    val bookStartX: FloatArray,
+    val bookEndX: FloatArray,
+    val maxWeight: Int,
+    val isDemo: Boolean
+)
+
+/** Компактный предфильтрованный набор для плавных 60 FPS во время жеста. */
+private class GestureSubset(
+    val indices: IntArray,
+    val overviewBins: FloatArray,
+    val binIsNt: BooleanArray,
+    val totalMatching: Int,
+    val minWeight: Int
+)
+
 private data class CachedViewportLayer(
     val bitmap: ImageBitmap,
     val zoom: Float,
@@ -147,8 +180,7 @@ private data class CachedViewportLayer(
     val panY: Float,
     val filterMode: ArcFilterMode,
     val bookFilter: Int?,
-    val threshold: Float,
-    val totalMatchingCount: Int
+    val threshold: Float
 )
 
 private val MAJOR_BOOK_LABELS = setOf(
@@ -157,6 +189,9 @@ private val MAJOR_BOOK_LABELS = setOf(
 )
 
 private const val MAX_ZOOM = 25f
+private const val OVERVIEW_BINS = 420
+private const val GESTURE_INDEX_CAP = 4_500
+private const val LIVE_DRAW_ARC_CAP = 650
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -186,6 +221,8 @@ fun CrossRefMapScreen(
         }
     }
 
+    val reusableComposePath = remember { Path() }
+
     var filterMode by remember { mutableStateOf(ArcFilterMode.ALL) }
     var selectedBookId by remember { mutableStateOf<Int?>(null) }
     var densityThreshold by remember { mutableFloatStateOf(0.25f) }
@@ -197,23 +234,42 @@ fun CrossRefMapScreen(
     var panX by remember { mutableFloatStateOf(0f) }
     var panY by remember { mutableFloatStateOf(0f) }
 
+    var prepared by remember { mutableStateOf<PreparedArcCoords?>(null) }
+    var gestureSubset by remember { mutableStateOf<GestureSubset?>(null) }
     var cachedLayer by remember { mutableStateOf<CachedViewportLayer?>(null) }
-    var isRenderingLayer by remember { mutableStateOf(false) }
 
     var selectedNode by remember { mutableStateOf<SelectedNodeInfo?>(null) }
     var activeFlight by remember { mutableStateOf<ArcFlight?>(null) }
     val flightProgress = remember { Animatable(0f) }
 
-    LaunchedEffect(arcData, filterMode, selectedBookId, densityThreshold, canvasSize, zoom, panX, panY) {
+    // 1. Один раз готовим плоские массивы для сверхбыстрого доступа без HashMap
+    LaunchedEffect(arcData) {
         val data = arcData ?: return@LaunchedEffect
+        prepared = withContext(Dispatchers.Default) {
+            prepareArcCoords(data)
+        }
+    }
+
+    // 2. Один раз при смене фильтра/порога готовим быстрый поднабор для жестов
+    LaunchedEffect(prepared, filterMode, selectedBookId, densityThreshold) {
+        val p = prepared ?: return@LaunchedEffect
+        gestureSubset = withContext(Dispatchers.Default) {
+            buildGestureSubset(p, filterMode, selectedBookId, densityThreshold)
+        }
+    }
+
+    // 3. Когда палец отпущен (пауза 180 мс), пересчитываем чёткий векторный слой 1:1 к экрану
+    LaunchedEffect(prepared, gestureSubset, filterMode, selectedBookId, densityThreshold, canvasSize, zoom, panX, panY) {
+        val p = prepared ?: return@LaunchedEffect
+        val subset = gestureSubset ?: return@LaunchedEffect
         if (canvasSize.width < 50 || canvasSize.height < 50) return@LaunchedEffect
         if (cachedLayer != null) {
-            delay(100L)
+            delay(180L)
         }
-        isRenderingLayer = true
         val built = withContext(Dispatchers.Default) {
             buildViewportVectorLayer(
-                data = data,
+                prepared = p,
+                minWeight = subset.minWeight,
                 screenW = canvasSize.width,
                 screenH = canvasSize.height,
                 zoom = zoom,
@@ -225,7 +281,6 @@ fun CrossRefMapScreen(
             )
         }
         cachedLayer = built
-        isRenderingLayer = false
     }
 
     LaunchedEffect(activeFlight) {
@@ -257,7 +312,8 @@ fun CrossRefMapScreen(
     }
 
     fun selectVerseAtScreenX(tapScreenX: Float) {
-        val data = arcData ?: return
+        val p = prepared ?: return
+        val subset = gestureSubset ?: return
         val w = canvasSize.width.toFloat()
         if (w <= 0f) return
         val worldX = (tapScreenX - w * 0.5f - panX) / zoom + w * 0.5f
@@ -265,12 +321,12 @@ fun CrossRefMapScreen(
         val usableW = (w - 2f * padX).coerceAtLeast(1f)
         val normTap = ((worldX - padX) / usableW).coerceIn(0f, 1f)
 
-        val picked = findNearestActiveVerse(
-            data = data,
+        val picked = findNearestActiveVerseFast(
+            p = p,
             targetNormX = normTap,
             filterMode = filterMode,
             bookFilter = selectedBookId,
-            threshold = densityThreshold
+            minWeight = subset.minWeight
         ) ?: return
 
         val verseKey = picked.first
@@ -303,7 +359,7 @@ fun CrossRefMapScreen(
     val latestPanX by rememberUpdatedState(panX)
     val latestPanY by rememberUpdatedState(panY)
     val latestSize by rememberUpdatedState(canvasSize)
-    val latestData by rememberUpdatedState(arcData)
+    val latestPrepared by rememberUpdatedState(prepared)
     val latestFlight by rememberUpdatedState(activeFlight)
 
     Box(
@@ -341,7 +397,7 @@ fun CrossRefMapScreen(
                         panY = clampedY
                     }
                 }
-                .pointerInput(filterMode, selectedBookId, densityThreshold, arcData) {
+                .pointerInput(filterMode, selectedBookId, densityThreshold, prepared) {
                     detectTapGestures(
                         onDoubleTap = { tap ->
                             if (latestFlight != null) return@detectTapGestures
@@ -368,7 +424,7 @@ fun CrossRefMapScreen(
                             }
                         },
                         onTap = { tap ->
-                            if (latestFlight != null || latestData == null) return@detectTapGestures
+                            if (latestFlight != null || latestPrepared == null) return@detectTapGestures
                             selectVerseAtScreenX(tap.x)
                         }
                     )
@@ -419,8 +475,10 @@ fun CrossRefMapScreen(
             )
 
             val isDimmed = selectedNode != null || activeFlight != null
-
+            val p = prepared
+            val subset = gestureSubset
             val layer = cachedLayer
+
             val layerExactMatch = layer != null &&
                 layer.filterMode == filterMode &&
                 layer.bookFilter == selectedBookId &&
@@ -436,22 +494,18 @@ fun CrossRefMapScreen(
                     dstSize = IntSize(w.roundToInt(), h.roundToInt()),
                     alpha = if (isDimmed) 0.22f else 1f
                 )
-            } else {
-                val data = arcData
-                if (data != null) {
-                    drawLiveVectorPreview(
-                        data = data,
-                        w = w,
-                        h = h,
-                        screenHorizonY = screenHorizonY,
-                        maxArcHeight = maxArcHeight * min(zoom, 8f),
-                        filterMode = filterMode,
-                        bookFilter = selectedBookId,
-                        threshold = densityThreshold,
-                        dimFactor = if (isDimmed) 0.22f else 1f,
-                        toScreenX = ::toScreenX
-                    )
-                }
+            } else if (p != null && subset != null) {
+                drawFastLiveVectorPreview(
+                    p = p,
+                    subset = subset,
+                    w = w,
+                    h = h,
+                    screenHorizonY = screenHorizonY,
+                    maxArcHeight = maxArcHeight * min(zoom, 8f),
+                    dimFactor = if (isDimmed) 0.22f else 1f,
+                    reusablePath = reusableComposePath,
+                    toScreenX = ::toScreenX
+                )
             }
 
             drawLine(
@@ -461,9 +515,8 @@ fun CrossRefMapScreen(
                 strokeWidth = 1.6f
             )
 
-            val data = arcData
-            if (data != null) {
-                val ntX = toScreenX(data.bookStartX[51])
+            if (p != null) {
+                val ntX = toScreenX(p.bookStartX[51])
                 if (ntX in -10f..(w + 10f)) {
                     drawLine(
                         color = Color(0xFFFFD87A).copy(alpha = 0.88f),
@@ -474,20 +527,20 @@ fun CrossRefMapScreen(
                 }
 
                 val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = android.graphics.Color.argb(if (isDimmed) 105 else 215, 200, 219, 245)
+                    color = AndroidColor.argb(if (isDimmed) 105 else 215, 200, 219, 245)
                     textSize = (10f * density).coerceIn(22f, 34f)
                     textAlign = Paint.Align.CENTER
                     typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
                 }
                 val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = android.graphics.Color.argb(100, 145, 180, 225)
+                    color = AndroidColor.argb(100, 145, 180, 225)
                     strokeWidth = 1.3f
                 }
                 var lastLabelRight = -999f
                 val native = drawContext.canvas.nativeCanvas
                 for (b in 1..77) {
-                    val bStart = toScreenX(data.bookStartX[b])
-                    val bEnd = toScreenX(data.bookEndX[b])
+                    val bStart = toScreenX(p.bookStartX[b])
+                    val bEnd = toScreenX(p.bookEndX[b])
                     if (bEnd < -30f || bStart > w + 30f) continue
                     val bookWidthPx = bEnd - bStart
                     if (bookWidthPx >= 6f) {
@@ -509,39 +562,23 @@ fun CrossRefMapScreen(
             }
 
             val node = selectedNode
-            if (node != null && data != null) {
-                val n = data.fromKeys.size
+            if (node != null && p != null) {
                 var drawn = 0
-                for (i in 0 until n) {
-                    val fk = data.fromKeys[i]
-                    val tk = data.toKeys[i]
+                val maxV = maxArcHeight * min(zoom, 8f)
+                for (i in 0 until p.count) {
+                    val fk = p.fromKeys[i]
+                    val tk = p.toKeys[i]
                     if (fk != node.verseKey && tk != node.verseKey) continue
-                    val otherKey = if (fk == node.verseKey) tk else fk
-                    val nx1 = resolveNormX(data, node.verseKey)
-                    val nx2 = resolveNormX(data, otherKey)
-                    val sx1 = toScreenX(nx1)
-                    val sx2 = toScreenX(nx2)
-                    val c = arcSpectrumColor(abs(nx2 - nx1))
-                    drawCrispVectorArc(
-                        sx1 = sx1,
-                        sx2 = sx2,
-                        screenW = w,
-                        horizonY = screenHorizonY,
-                        maxVerticalR = maxArcHeight * min(zoom, 8f),
-                        color = c.copy(alpha = 0.24f),
-                        strokeWidth = 7f
-                    )
-                    drawCrispVectorArc(
-                        sx1 = sx1,
-                        sx2 = sx2,
-                        screenW = w,
-                        horizonY = screenHorizonY,
-                        maxVerticalR = maxArcHeight * min(zoom, 8f),
-                        color = c.copy(alpha = 0.96f),
-                        strokeWidth = 2.4f
-                    )
-                    if (sx2 in -20f..(w + 20f)) {
-                        drawCircle(color = c, radius = 4.5f, center = Offset(sx2, screenHorizonY))
+                    val sx1 = toScreenX(p.x1[i])
+                    val sx2 = toScreenX(p.x2[i])
+                    val rgb = p.rgb[i]
+                    val glowCol = Color((64 shl 24) or (rgb and 0x00FFFFFF))
+                    val mainCol = Color((245 shl 24) or (rgb and 0x00FFFFFF))
+                    drawCrispVectorArc(sx1, sx2, w, screenHorizonY, maxV, glowCol, 7f, reusableComposePath)
+                    drawCrispVectorArc(sx1, sx2, w, screenHorizonY, maxV, mainCol, 2.4f, reusableComposePath)
+                    val endX = if (fk == node.verseKey) sx2 else sx1
+                    if (endX in -20f..(w + 20f)) {
+                        drawCircle(color = mainCol, radius = 4.5f, center = Offset(endX, screenHorizonY))
                     }
                     drawn++
                     if (drawn >= 90) break
@@ -562,48 +599,38 @@ fun CrossRefMapScreen(
 
             val flight = activeFlight
             if (flight != null) {
-                val p = flightProgress.value
+                val prog = flightProgress.value
                 val sxStart = toScreenX(flight.fromNormX)
                 val sxEnd = toScreenX(flight.toNormX)
                 val leftX = min(sxStart, sxEnd)
                 val rightX = max(sxStart, sxEnd)
                 val cx = (leftX + rightX) * 0.5f
                 val r = ((rightX - leftX) * 0.5f).coerceAtLeast(18f)
-                val ry = min(r, maxArcHeight * min(zoom, 8f))
+                val maxV = maxArcHeight * min(zoom, 8f)
+                val ry = min(r, maxV)
                 val leftToRight = sxStart <= sxEnd
 
                 drawCrispVectorArc(
-                    sx1 = sxStart,
-                    sx2 = sxEnd,
-                    screenW = w,
-                    horizonY = screenHorizonY,
-                    maxVerticalR = maxArcHeight * min(zoom, 8f),
-                    color = flight.color.copy(alpha = 0.30f),
-                    strokeWidth = 3f
+                    sxStart, sxEnd, w, screenHorizonY, maxV,
+                    flight.color.copy(alpha = 0.30f), 3f, reusableComposePath
                 )
 
-                val cometPath = Path()
-                val segs = 40
-                var started = false
+                reusableComposePath.reset()
+                val segs = 32
                 for (s in 0..segs) {
-                    val tp = p * (s.toFloat() / segs)
+                    val tp = prog * (s.toFloat() / segs)
                     val th = if (leftToRight) PI * (1.0 - tp) else PI * tp
                     val px = cx + r * cos(th).toFloat()
                     val py = screenHorizonY + ry * sin(th).toFloat()
-                    if (!started) {
-                        cometPath.moveTo(px, py)
-                        started = true
-                    } else {
-                        cometPath.lineTo(px, py)
-                    }
+                    if (s == 0) reusableComposePath.moveTo(px, py) else reusableComposePath.lineTo(px, py)
                 }
                 drawPath(
-                    path = cometPath,
+                    path = reusableComposePath,
                     color = flight.color,
                     style = Stroke(width = 5f, cap = StrokeCap.Round)
                 )
 
-                val theta = if (leftToRight) PI * (1.0 - p) else PI * p
+                val theta = if (leftToRight) PI * (1.0 - prog) else PI * prog
                 val cometX = cx + r * cos(theta).toFloat()
                 val cometY = screenHorizonY + ry * sin(theta).toFloat()
                 drawCircle(
@@ -617,8 +644,8 @@ fun CrossRefMapScreen(
                     center = Offset(cometX, cometY)
                 )
 
-                if (p > 0.85f) {
-                    val ripple = (p - 0.85f) / 0.15f
+                if (prog > 0.85f) {
+                    val ripple = (prog - 0.85f) / 0.15f
                     drawCircle(
                         color = flight.color.copy(alpha = 1f - ripple),
                         radius = 8f + ripple * 36f,
@@ -651,8 +678,9 @@ fun CrossRefMapScreen(
                         if (status.isDemo) append("Демо: ")
                         append("${status.totalRefs} связей")
                         if (zoom > 1.05f) append(" • ×${String.format(Locale.US, "%.1f", zoom)}")
-                        if (cachedLayer != null && !status.isDemo) {
-                            append(" • в кадре ${cachedLayer?.totalMatchingCount ?: 0}")
+                        val matchCount = gestureSubset?.totalMatching
+                        if (matchCount != null && !status.isDemo) {
+                            append(" • фильтр: $matchCount")
                         }
                     }
                     Text(
@@ -769,13 +797,13 @@ fun CrossRefMapScreen(
             }
         }
 
-        if (isLoading || (isRenderingLayer && cachedLayer == null)) {
+        if (isLoading || prepared == null) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = Color(0xFF6CD3FF))
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        text = "Построение векторной карты…",
+                        text = "Подготовка векторной карты…",
                         color = Color(0xFFB7C7E8),
                         fontSize = 13.sp
                     )
@@ -784,7 +812,7 @@ fun CrossRefMapScreen(
         }
 
         AnimatedVisibility(
-            visible = selectedNode == null && activeFlight == null && cachedLayer != null,
+            visible = selectedNode == null && activeFlight == null && prepared != null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -1057,72 +1085,140 @@ fun CrossRefMapScreen(
     }
 }
 
-private fun DrawScope.drawLiveVectorPreview(
-    data: ArcGraphData,
-    w: Float,
-    h: Float,
-    screenHorizonY: Float,
-    maxArcHeight: Float,
-    filterMode: ArcFilterMode,
-    bookFilter: Int?,
-    threshold: Float,
-    dimFactor: Float,
-    toScreenX: (Float) -> Float
-) {
+private fun prepareArcCoords(data: ArcGraphData): PreparedArcCoords {
     val n = data.fromKeys.size
-    val minWeight = computeMinWeight(data.maxWeight, threshold)
-    val maxLiveArcs = if (data.isDemo) n else 1_600
-    var drawn = 0
+    val book1 = ByteArray(n)
+    val book2 = ByteArray(n)
+    val x1 = FloatArray(n)
+    val x2 = FloatArray(n)
+    val minX = FloatArray(n)
+    val maxX = FloatArray(n)
+    val rgb = IntArray(n)
+    val boost = FloatArray(n)
+    val invMaxW = 1f / max(1, data.maxWeight).toFloat()
 
-    val binCount = 180
-    val bins = FloatArray(binCount)
     for (i in 0 until n) {
-        val weight = data.weights[i]
-        if (weight < minWeight) break
         val fk = data.fromKeys[i]
         val tk = data.toKeys[i]
-        if (!matchesArcFilter(fk, tk, filterMode, bookFilter)) continue
+        book1[i] = BibleBooks.keyBookId(fk).coerceIn(1, 77).toByte()
+        book2[i] = BibleBooks.keyBookId(tk).coerceIn(1, 77).toByte()
         val nx1 = resolveNormX(data, fk)
         val nx2 = resolveNormX(data, tk)
-        val sx1 = toScreenX(nx1)
-        val sx2 = toScreenX(nx2)
-        if (sx1 in -20f..(w + 20f)) {
-            val b = ((sx1 / w) * (binCount - 1)).roundToInt().coerceIn(0, binCount - 1)
-            bins[b] += 1f
+        x1[i] = nx1
+        x2[i] = nx2
+        minX[i] = if (nx1 < nx2) nx1 else nx2
+        maxX[i] = if (nx1 > nx2) nx1 else nx2
+        rgb[i] = arcSpectrumColor(abs(nx2 - nx1)).toArgb() and 0x00FFFFFF
+        boost[i] = 0.6f + 0.8f * sqrt(data.weights[i].toFloat() * invMaxW)
+    }
+
+    return PreparedArcCoords(
+        count = n,
+        fromKeys = data.fromKeys,
+        toKeys = data.toKeys,
+        weights = data.weights,
+        book1 = book1,
+        book2 = book2,
+        x1 = x1,
+        x2 = x2,
+        minX = minX,
+        maxX = maxX,
+        rgb = rgb,
+        boost = boost,
+        bookStartX = data.bookStartX,
+        bookEndX = data.bookEndX,
+        maxWeight = data.maxWeight,
+        isDemo = data.isDemo
+    )
+}
+
+private fun buildGestureSubset(
+    p: PreparedArcCoords,
+    mode: ArcFilterMode,
+    bookFilter: Int?,
+    threshold: Float
+): GestureSubset {
+    val minW = computeMinWeight(p.maxWeight, threshold)
+    val tempIdx = IntArray(min(p.count, GESTURE_INDEX_CAP))
+    val bins = FloatArray(OVERVIEW_BINS)
+    val binIsNt = BooleanArray(OVERVIEW_BINS)
+    val ntBoundary = p.bookStartX[51]
+    var subsetCount = 0
+    var totalMatching = 0
+
+    for (i in 0 until p.count) {
+        if (p.weights[i] < minW && !p.isDemo) break
+        if (!matchesFilterFast(p.book1[i].toInt(), p.book2[i].toInt(), mode, bookFilter)) continue
+        totalMatching++
+        if (subsetCount < tempIdx.size) {
+            tempIdx[subsetCount++] = i
         }
-        if (sx2 in -20f..(w + 20f)) {
-            val b = ((sx2 / w) * (binCount - 1)).roundToInt().coerceIn(0, binCount - 1)
-            bins[b] += 1f
-        }
-        if (drawn < maxLiveArcs && max(sx1, sx2) >= -20f && min(sx1, sx2) <= w + 20f) {
-            val radius = abs(sx2 - sx1) * 0.5f
-            if (radius >= 1.2f) {
-                val c = arcSpectrumColor(abs(nx2 - nx1))
-                val alpha = (if (data.isDemo) 0.72f else 0.24f) * dimFactor
-                drawCrispVectorArc(
-                    sx1 = sx1,
-                    sx2 = sx2,
-                    screenW = w,
-                    horizonY = screenHorizonY,
-                    maxVerticalR = maxArcHeight,
-                    color = c.copy(alpha = alpha),
-                    strokeWidth = if (data.isDemo) 2.5f else 1.25f
-                )
-                drawn++
-            }
-        }
+        val nx1 = p.x1[i]
+        val nx2 = p.x2[i]
+        val inc = if (p.isDemo) 1f else p.boost[i]
+        val b1 = (nx1 * (OVERVIEW_BINS - 1)).roundToInt().coerceIn(0, OVERVIEW_BINS - 1)
+        val b2 = (nx2 * (OVERVIEW_BINS - 1)).roundToInt().coerceIn(0, OVERVIEW_BINS - 1)
+        bins[b1] += inc
+        bins[b2] += inc
+        if (nx1 >= ntBoundary) binIsNt[b1] = true
+        if (nx2 >= ntBoundary) binIsNt[b2] = true
     }
 
     var maxBin = 1f
     for (v in bins) if (v > maxBin) maxBin = v
-    val histH = (h * 0.30f).coerceAtLeast(40f)
-    val barW = max(1.6f, w / binCount * 0.9f)
-    for (b in 0 until binCount) {
-        val raw = bins[b]
-        if (raw <= 0f) continue
-        val normH = sqrt(raw / maxBin)
-        val x = (b.toFloat() / (binCount - 1)) * w
-        val c = lerp(Color(0xFF7B6CFF), Color(0xFF66E6FF), normH * 0.78f)
+    val invMax = 1f / maxBin
+    for (b in bins.indices) {
+        bins[b] = sqrt(bins[b] * invMax)
+    }
+
+    val indices = if (subsetCount == tempIdx.size) tempIdx else tempIdx.copyOf(subsetCount)
+    return GestureSubset(indices, bins, binIsNt, totalMatching, minW)
+}
+
+/** Сверхбыстрая векторная отрисовка во время жеста: 0 HashMap, 0 аллокаций Path. */
+private fun DrawScope.drawFastLiveVectorPreview(
+    p: PreparedArcCoords,
+    subset: GestureSubset,
+    w: Float,
+    h: Float,
+    screenHorizonY: Float,
+    maxArcHeight: Float,
+    dimFactor: Float,
+    reusablePath: Path,
+    toScreenX: (Float) -> Float
+) {
+    val indices = subset.indices
+    val baseAlpha = (if (p.isDemo) 0.72f else 0.25f) * dimFactor
+    val strokeW = if (p.isDemo) 2.5f else 1.25f
+    var drawn = 0
+
+    for (k in indices.indices) {
+        val i = indices[k]
+        val sx1 = toScreenX(p.minX[i])
+        val sx2 = toScreenX(p.maxX[i])
+        if (sx2 < -20f || sx1 > w + 20f) continue
+        if (sx2 - sx1 < 2.2f) continue
+        val alphaInt = (baseAlpha * p.boost[i] * 255f).roundToInt().coerceIn(18, 235)
+        val col = Color((alphaInt shl 24) or (p.rgb[i] and 0x00FFFFFF))
+        drawCrispVectorArc(sx1, sx2, w, screenHorizonY, maxArcHeight, col, strokeW, reusablePath)
+        drawn++
+        if (drawn >= LIVE_DRAW_ARC_CAP) break
+    }
+
+    val histH = (h * 0.32f).coerceAtLeast(40f)
+    val barW = max(1.5f, w / OVERVIEW_BINS * 1.15f)
+    val bins = subset.overviewBins
+    val ntFlags = subset.binIsNt
+    for (b in bins.indices) {
+        val normH = bins[b]
+        if (normH <= 0.01f) continue
+        val x = toScreenX(b.toFloat() / (OVERVIEW_BINS - 1))
+        if (x < -4f || x > w + 4f) continue
+        val c = if (ntFlags[b]) {
+            lerp(Color(0xFF42C5FF), Color(0xFFFFD8A8), normH * 0.7f)
+        } else {
+            lerp(Color(0xFF7B6CFF), Color(0xFF66E6FF), normH * 0.75f)
+        }
         drawLine(
             color = c.copy(alpha = (0.42f + 0.45f * normH) * dimFactor),
             start = Offset(x, screenHorizonY),
@@ -1140,7 +1236,8 @@ private fun DrawScope.drawCrispVectorArc(
     horizonY: Float,
     maxVerticalR: Float,
     color: Color,
-    strokeWidth: Float
+    strokeWidth: Float,
+    reusablePath: Path
 ) {
     val left = min(sx1, sx2)
     val right = max(sx1, sx2)
@@ -1163,20 +1260,23 @@ private fun DrawScope.drawCrispVectorArc(
         val cx = (left + right) * 0.5f
         val xStart = max(left, -16f)
         val xEnd = min(right, screenW + 16f)
-        val path = Path()
-        val steps = 32
+        reusablePath.reset()
+        val steps = 20
+        val invSteps = 1f / steps
         for (s in 0..steps) {
-            val x = xStart + (xEnd - xStart) * (s.toFloat() / steps)
+            val x = xStart + (xEnd - xStart) * (s * invSteps)
             val dx = ((x - cx) / r).coerceIn(-1f, 1f)
             val y = horizonY + ry * sqrt((1f - dx * dx).coerceAtLeast(0f))
-            if (s == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            if (s == 0) reusablePath.moveTo(x, y) else reusablePath.lineTo(x, y)
         }
-        drawPath(path = path, color = color, style = Stroke(width = strokeWidth))
+        drawPath(path = reusablePath, color = color, style = Stroke(width = strokeWidth))
     }
 }
 
+/** Один быстрый проход по плоским массивам: пересборка 1:1 к экрану после остановки жеста. */
 private fun buildViewportVectorLayer(
-    data: ArcGraphData,
+    prepared: PreparedArcCoords,
+    minWeight: Int,
     screenW: Int,
     screenH: Int,
     zoom: Float,
@@ -1186,7 +1286,7 @@ private fun buildViewportVectorLayer(
     bookFilter: Int?,
     threshold: Float
 ): CachedViewportLayer {
-    val scaleFactor = min(1f, min(1920f / screenW.toFloat(), 2400f / screenH.toFloat()))
+    val scaleFactor = min(1f, min(1680f / screenW.toFloat(), 2200f / screenH.toFloat()))
     val bmpW = (screenW * scaleFactor).roundToInt().coerceAtLeast(100)
     val bmpH = (screenH * scaleFactor).roundToInt().coerceAtLeast(100)
 
@@ -1201,108 +1301,80 @@ private fun buildViewportVectorLayer(
     val maxArcHeight = (h * 0.42f).coerceAtLeast(80f) * min(zoom, 8f) * scaleFactor
     val screenHorizonY = ((horizonY - h * 0.5f) * zoom + h * 0.5f + panY) * scaleFactor
     val maxHistHeight = (h * 0.34f).coerceAtLeast(45f) * scaleFactor
+    val halfW = w * 0.5f
+    val bmpScale = usableW * zoom * scaleFactor
+    val bmpOrigin = ((padX - halfW) * zoom + halfW + panX) * scaleFactor
 
-    fun toBmpX(normX: Float): Float {
-        val worldX = padX + normX * usableW
-        return ((worldX - w * 0.5f) * zoom + w * 0.5f + panX) * scaleFactor
-    }
-
-    val minWeight = computeMinWeight(data.maxWeight, threshold)
-    val n = data.fromKeys.size
-    val drawCap = if (data.isDemo) n else 22_000
-
-    val binCount = (bmpW / 2.2f).roundToInt().coerceIn(220, 620)
+    val drawCap = if (prepared.isDemo) prepared.count else 18_000
+    val binCount = (bmpW / 2.5f).roundToInt().coerceIn(220, 520)
     val bins = FloatArray(binCount)
     val binIsNt = BooleanArray(binCount)
-    var totalMatching = 0
-    var visibleCount = 0
-
-    val ntBoundaryNorm = data.bookStartX[51]
-    for (i in 0 until n) {
-        val weight = data.weights[i]
-        if (weight < minWeight) break
-        val fk = data.fromKeys[i]
-        val tk = data.toKeys[i]
-        if (!matchesArcFilter(fk, tk, filterMode, bookFilter)) continue
-        totalMatching++
-        val nx1 = resolveNormX(data, fk)
-        val nx2 = resolveNormX(data, tk)
-        val x1 = toBmpX(nx1)
-        val x2 = toBmpX(nx2)
-        if (max(x1, x2) < -20f || min(x1, x2) > bmpW + 20f) continue
-        visibleCount++
-        val inc = if (data.isDemo) 1f else 0.55f + 0.45f * sqrt(weight.toFloat() / max(1, data.maxWeight))
-        if (x1 in 0f..bmpW.toFloat()) {
-            val b1 = ((x1 / bmpW) * (binCount - 1)).roundToInt().coerceIn(0, binCount - 1)
-            bins[b1] += inc
-            if (nx1 >= ntBoundaryNorm) binIsNt[b1] = true
-        }
-        if (x2 in 0f..bmpW.toFloat()) {
-            val b2 = ((x2 / bmpW) * (binCount - 1)).roundToInt().coerceIn(0, binCount - 1)
-            bins[b2] += inc
-            if (nx2 >= ntBoundaryNorm) binIsNt[b2] = true
-        }
-    }
+    val ntBoundary = prepared.bookStartX[51]
 
     val baseAlpha = when {
-        data.isDemo -> 200
-        visibleCount < 500 -> 130
-        visibleCount < 2_000 -> 78
-        visibleCount < 7_000 -> 46
-        visibleCount < 15_000 -> 30
-        else -> 22
+        prepared.isDemo -> 200f
+        zoom >= 8f -> 78f
+        zoom >= 3.5f -> 46f
+        else -> 28f
     }
+
     val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = when {
-            data.isDemo -> 2.8f * scaleFactor
+            prepared.isDemo -> 2.8f * scaleFactor
             zoom >= 5f -> 1.6f * scaleFactor
             else -> 1.25f * scaleFactor
         }
     }
     val rect = RectF()
     val segPath = AndroidPath()
+    val bmpWf = bmpW.toFloat()
+    val giantThreshold = bmpWf * 2.2f
+    val binScale = (binCount - 1) / bmpWf
     var drawn = 0
-    for (i in 0 until n) {
-        val weight = data.weights[i]
-        if (weight < minWeight) break
-        if (drawn >= drawCap) break
-        val fk = data.fromKeys[i]
-        val tk = data.toKeys[i]
-        if (!matchesArcFilter(fk, tk, filterMode, bookFilter)) continue
 
-        val nx1 = resolveNormX(data, fk)
-        val nx2 = resolveNormX(data, tk)
-        val px1 = toBmpX(nx1)
-        val px2 = toBmpX(nx2)
-        val left = min(px1, px2)
-        val right = max(px1, px2)
-        if (right < -20f || left > bmpW + 20f) continue
+    for (i in 0 until prepared.count) {
+        if (prepared.weights[i] < minWeight && !prepared.isDemo) break
+        if (!matchesFilterFast(prepared.book1[i].toInt(), prepared.book2[i].toInt(), filterMode, bookFilter)) continue
+
+        val nx1 = prepared.minX[i]
+        val nx2 = prepared.maxX[i]
+        val left = bmpOrigin + nx1 * bmpScale
+        val right = bmpOrigin + nx2 * bmpScale
+        if (right < -20f || left > bmpWf + 20f) continue
+
+        val inc = prepared.boost[i]
+        if (left >= 0f && left <= bmpWf) {
+            val b1 = (left * binScale).toInt().coerceIn(0, binCount - 1)
+            bins[b1] += inc
+            if (nx1 >= ntBoundary) binIsNt[b1] = true
+        }
+        if (right >= 0f && right <= bmpWf) {
+            val b2 = (right * binScale).toInt().coerceIn(0, binCount - 1)
+            bins[b2] += inc
+            if (nx2 >= ntBoundary) binIsNt[b2] = true
+        }
+
+        if (drawn >= drawCap) continue
         val r = (right - left) * 0.5f
         if (r < 0.8f) continue
         val ry = min(r, maxArcHeight)
 
-        val c = arcSpectrumColor(abs(nx2 - nx1))
-        val boost = 0.6f + 0.8f * sqrt(weight.toFloat() / max(1, data.maxWeight))
-        val alpha = (baseAlpha * boost).roundToInt().coerceIn(14, 240)
-        arcPaint.color = android.graphics.Color.argb(
-            alpha,
-            (c.red * 255f).roundToInt(),
-            (c.green * 255f).roundToInt(),
-            (c.blue * 255f).roundToInt()
-        )
+        val alpha = (baseAlpha * inc).toInt().coerceIn(14, 240)
+        arcPaint.color = (alpha shl 24) or (prepared.rgb[i] and 0x00FFFFFF)
 
-        if (r <= bmpW * 2.2f) {
+        if (r <= giantThreshold) {
             rect.set(left, screenHorizonY - ry, right, screenHorizonY + ry)
             canvas.drawArc(rect, 0f, 180f, false, arcPaint)
         } else {
             val cx = (left + right) * 0.5f
             val xStart = max(left, -16f)
-            val xEnd = min(right, bmpW + 16f)
+            val xEnd = min(right, bmpWf + 16f)
             segPath.reset()
-            val steps = 36
+            val steps = 20
+            val invSteps = 1f / steps
             for (s in 0..steps) {
-                val x = xStart + (xEnd - xStart) * (s.toFloat() / steps)
+                val x = xStart + (xEnd - xStart) * (s * invSteps)
                 val dx = ((x - cx) / r).coerceIn(-1f, 1f)
                 val y = screenHorizonY + ry * sqrt((1f - dx * dx).coerceAtLeast(0f))
                 if (s == 0) segPath.moveTo(x, y) else segPath.lineTo(x, y)
@@ -1314,20 +1386,21 @@ private fun buildViewportVectorLayer(
 
     var maxBin = 1f
     for (v in bins) if (v > maxBin) maxBin = v
+    val invMaxBin = 1f / maxBin
     val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = max(1.3f, bmpW.toFloat() / binCount * 1.1f)
+        strokeWidth = max(1.3f, bmpWf / binCount * 1.1f)
         strokeCap = Paint.Cap.ROUND
     }
     val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = max(3.2f, bmpW.toFloat() / binCount * 2.2f)
+        strokeWidth = max(3.2f, bmpWf / binCount * 2.2f)
         strokeCap = Paint.Cap.ROUND
     }
     for (b in 0 until binCount) {
         val raw = bins[b]
         if (raw <= 0f) continue
-        val normH = sqrt(raw / maxBin)
+        val normH = sqrt(raw * invMaxBin)
         val hPx = normH * maxHistHeight
-        val x = (b.toFloat() / (binCount - 1)) * bmpW
+        val x = (b.toFloat() / (binCount - 1)) * bmpWf
         val coreColor = if (binIsNt[b]) {
             lerp(Color(0xFF42C5FF), Color(0xFFFFD8A8), normH * 0.7f)
         } else {
@@ -1346,45 +1419,38 @@ private fun buildViewportVectorLayer(
         panY = panY,
         filterMode = filterMode,
         bookFilter = bookFilter,
-        threshold = threshold,
-        totalMatchingCount = totalMatching
+        threshold = threshold
     )
 }
 
-private fun findNearestActiveVerse(
-    data: ArcGraphData,
+private fun findNearestActiveVerseFast(
+    p: PreparedArcCoords,
     targetNormX: Float,
     filterMode: ArcFilterMode,
     bookFilter: Int?,
-    threshold: Float
+    minWeight: Int
 ): Pair<Int, Float>? {
-    val n = data.fromKeys.size
-    if (n == 0) return null
-    val minW = computeMinWeight(data.maxWeight, threshold)
+    if (p.count == 0) return null
     var bestKey = -1
     var bestNormX = 0f
     var bestDist = Float.MAX_VALUE
 
-    for (i in 0 until n) {
-        if (data.weights[i] < minW && !data.isDemo) break
-        val fk = data.fromKeys[i]
-        val tk = data.toKeys[i]
-        if (!matchesArcFilter(fk, tk, filterMode, bookFilter)) continue
+    for (i in 0 until p.count) {
+        if (p.weights[i] < minWeight && !p.isDemo) break
+        if (!matchesFilterFast(p.book1[i].toInt(), p.book2[i].toInt(), filterMode, bookFilter)) continue
 
-        val x1 = resolveNormX(data, fk)
-        val d1 = abs(x1 - targetNormX)
+        val d1 = abs(p.x1[i] - targetNormX)
         if (d1 < bestDist) {
             bestDist = d1
-            bestKey = fk
-            bestNormX = x1
+            bestKey = p.fromKeys[i]
+            bestNormX = p.x1[i]
         }
 
-        val x2 = resolveNormX(data, tk)
-        val d2 = abs(x2 - targetNormX)
+        val d2 = abs(p.x2[i] - targetNormX)
         if (d2 < bestDist) {
             bestDist = d2
-            bestKey = tk
-            bestNormX = x2
+            bestKey = p.toKeys[i]
+            bestNormX = p.x2[i]
         }
     }
 
@@ -1397,14 +1463,12 @@ private fun computeMinWeight(maxWeight: Int, threshold: Float): Int {
     return scaled.coerceAtLeast(1)
 }
 
-private fun matchesArcFilter(
-    fromKey: Int,
-    toKey: Int,
+private fun matchesFilterFast(
+    b1: Int,
+    b2: Int,
     mode: ArcFilterMode,
     bookFilter: Int?
 ): Boolean {
-    val b1 = BibleBooks.keyBookId(fromKey)
-    val b2 = BibleBooks.keyBookId(toKey)
     if (bookFilter != null && b1 != bookFilter && b2 != bookFilter) return false
     val ot1 = b1 <= 50
     val ot2 = b2 <= 50
