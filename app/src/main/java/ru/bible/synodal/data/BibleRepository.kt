@@ -22,6 +22,13 @@ data class SearchResponse(
 
 class BibleRepository(private val context: Context) {
 
+    companion object {
+        private const val PARSER_PREFS = "bible_parser_meta"
+        private const val KEY_PARSER_VERSION = "parser_version"
+        private const val KEY_IMPORTED_MANUALLY = "imported_manually"
+        private const val CURRENT_PARSER_VERSION = 3
+    }
+
     private val database = BibleDatabase.getInstance(context)
     private val dao = database.bibleDao()
     private val crossRefDb = CrossRefDatabase(context)
@@ -48,12 +55,21 @@ class BibleRepository(private val context: Context) {
     ): InitResult = withContext(Dispatchers.IO) {
         runCatching {
             crossRefDb.ensureOpen()
-            if (dao.getVerseCount() > 0 && dao.getBookCount() > 0) {
+            val metaPrefs = context.getSharedPreferences(PARSER_PREFS, Context.MODE_PRIVATE)
+            val savedVersion = metaPrefs.getInt(KEY_PARSER_VERSION, 1)
+            val importedManually = metaPrefs.getBoolean(KEY_IMPORTED_MANUALLY, false)
+            val assetList = context.assets.list("")?.toSet() ?: emptySet()
+            val hasBundledAsset = "bible.fb2" in assetList
+            val needReparseBundled = hasBundledAsset && !importedManually && savedVersion < CURRENT_PARSER_VERSION
+
+            if (!needReparseBundled && dao.getVerseCount() > 0 && dao.getBookCount() > 0) {
                 return@withContext InitResult.Ready
             }
 
-            val assetList = context.assets.list("")?.toSet() ?: emptySet()
-            if ("bible.fb2" !in assetList) {
+            if (!hasBundledAsset) {
+                if (dao.getVerseCount() > 0 && dao.getBookCount() > 0) {
+                    return@withContext InitResult.Ready
+                }
                 return@withContext InitResult.MissingBibleAsset
             }
 
@@ -72,6 +88,10 @@ class BibleRepository(private val context: Context) {
             }
 
             dao.replaceBibleContent(parsed.books, parsed.verses)
+            metaPrefs.edit()
+                .putInt(KEY_PARSER_VERSION, CURRENT_PARSER_VERSION)
+                .putBoolean(KEY_IMPORTED_MANUALLY, false)
+                .apply()
             InitResult.Ready
         }.getOrElse { e ->
             InitResult.Error(e.message ?: "Ошибка инициализации базы данных")
@@ -97,6 +117,10 @@ class BibleRepository(private val context: Context) {
             }
 
             dao.replaceBibleContent(parsed.books, parsed.verses)
+            context.getSharedPreferences(PARSER_PREFS, Context.MODE_PRIVATE).edit()
+                .putInt(KEY_PARSER_VERSION, CURRENT_PARSER_VERSION)
+                .putBoolean(KEY_IMPORTED_MANUALLY, true)
+                .apply()
             crossRefDb.ensureOpen()
             InitResult.Ready
         }.getOrElse { e ->
@@ -222,7 +246,7 @@ class BibleRepository(private val context: Context) {
 
     suspend fun search(
         rawQuery: String,
-        testamentFilter: String?, // null = все, "OT", "NT"
+        testamentFilter: String?,
         bookIdFilter: Int?
     ): SearchResponse = withContext(Dispatchers.IO) {
         val trimmed = rawQuery.trim()
