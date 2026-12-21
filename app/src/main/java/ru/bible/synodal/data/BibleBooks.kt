@@ -1,65 +1,378 @@
 package ru.bible.synodal.data
 
-/**
- * Минимальный встроенный набор классических перекрёстных ссылок
- * в синодальной нумерации (используется только если assets/crossrefs.db не добавлена).
- */
-object DemoCrossRefs {
-    private fun edge(
-        b1: Int, c1: Int, v1: Int,
-        b2: Int, c2: Int, v2: Int,
-        weight: Int
-    ) = CrossRefEdge(
-        fromKey = BibleBooks.makeVerseKey(b1, c1, v1),
-        toKey = BibleBooks.makeVerseKey(b2, c2, v2),
-        weight = weight
+import java.util.Locale
+
+enum class Testament(val code: String, val titleRu: String) {
+    OT("OT", "Ветхий Завет"),
+    NT("NT", "Новый Завет")
+}
+
+data class BookInfo(
+    val id: Int,
+    val name: String,
+    val shortName: String,
+    val osis: String,
+    val testament: Testament,
+    val isCanonical: Boolean,
+    val isSingleChapter: Boolean = false,
+    val aliases: List<String> = emptyList()
+)
+
+data class ParsedReference(
+    val bookId: Int,
+    val chapter: Int,
+    val verse: Int? = null
+)
+
+object BibleBooks {
+    private val RU_LOCALE = Locale("ru")
+
+    // Единая формула ключа стиха (совпадает со scripts/build_crossrefs.py)
+    fun makeVerseKey(bookId: Int, chapter: Int, verse: Int): Int =
+        bookId * 1_000_000 + chapter * 1_000 + verse
+
+    fun keyBookId(key: Int): Int = key / 1_000_000
+    fun keyChapter(key: Int): Int = (key % 1_000_000) / 1_000
+    fun keyVerse(key: Int): Int = key % 1_000
+
+    val all: List<BookInfo> = listOf(
+        // === ВЕТХИЙ ЗАВЕТ: 1..50 (39 канонических + 11 неканонических) ===
+        BookInfo(1, "Бытие", "Быт", "Gen", Testament.OT, true,
+            aliases = listOf("быт", "бытие", "первая книга моисеева", "gen", "genesis")),
+        BookInfo(2, "Исход", "Исх", "Exod", Testament.OT, true,
+            aliases = listOf("исх", "исход", "вторая книга моисеева", "exod", "ex", "exodus")),
+        BookInfo(3, "Левит", "Лев", "Lev", Testament.OT, true,
+            aliases = listOf("лев", "левит", "третья книга моисеева", "lev", "leviticus")),
+        BookInfo(4, "Числа", "Чис", "Num", Testament.OT, true,
+            aliases = listOf("чис", "числ", "числа", "четвертая книга моисеева", "num", "numbers")),
+        BookInfo(5, "Второзаконие", "Втор", "Deut", Testament.OT, true,
+            aliases = listOf("втор", "вт", "второзаконие", "пятая книга моисеева", "deut", "deu", "dt")),
+        BookInfo(6, "Иисус Навин", "Нав", "Josh", Testament.OT, true,
+            aliases = listOf("нав", "иис нав", "иисус навин", "книга иисуса навина", "иисуса навина", "josh", "jos")),
+        BookInfo(7, "Судьи", "Суд", "Judg", Testament.OT, true,
+            aliases = listOf("суд", "судей", "судьи", "книга судей", "книга судей израилевых", "judg", "jdg")),
+        BookInfo(8, "Руфь", "Руф", "Ruth", Testament.OT, true,
+            aliases = listOf("руф", "руфь", "книга руфь", "книга руфи", "ruth", "ru")),
+        BookInfo(9, "1 Царств", "1 Цар", "1Sam", Testament.OT, true,
+            aliases = listOf("1 цар", "1 царств", "1-я царств", "1-я книга царств", "1 книга царств", "1 царей", "1sam", "1sa")),
+        BookInfo(10, "2 Царств", "2 Цар", "2Sam", Testament.OT, true,
+            aliases = listOf("2 цар", "2 царств", "2-я царств", "2-я книга царств", "2 книга царств", "2 царей", "2sam", "2sa")),
+        BookInfo(11, "3 Царств", "3 Цар", "1Kgs", Testament.OT, true,
+            aliases = listOf("3 цар", "3 царств", "3-я царств", "3-я книга царств", "3 книга царств", "1kgs", "1ki")),
+        BookInfo(12, "4 Царств", "4 Цар", "2Kgs", Testament.OT, true,
+            aliases = listOf("4 цар", "4 царств", "4-я царств", "4-я книга царств", "4 книга царств", "2kgs", "2ki")),
+        BookInfo(13, "1 Паралипоменон", "1 Пар", "1Chr", Testament.OT, true,
+            aliases = listOf("1 пар", "1 паралипоменон", "1-я паралипоменон", "1-я книга паралипоменон", "1 книга паралипоменон", "1chr", "1ch")),
+        BookInfo(14, "2 Паралипоменон", "2 Пар", "2Chr", Testament.OT, true,
+            aliases = listOf("2 пар", "2 паралипоменон", "2-я паралипоменон", "2-я книга паралипоменон", "2 книга паралипоменон", "2chr", "2ch")),
+        BookInfo(15, "1 Ездры", "1 Езд", "Ezra", Testament.OT, true,
+            aliases = listOf("1 езд", "1 ездр", "1 ездры", "1-я ездры", "1-я книга ездры", "1 книга ездры", "езд", "ездра", "ездры", "книга ездры", "ezra", "ezr")),
+        BookInfo(16, "Неемия", "Неем", "Neh", Testament.OT, true,
+            aliases = listOf("неем", "неемия", "неемии", "книга неемии", "neh", "ne")),
+        BookInfo(17, "2 Ездры", "2 Езд", "1Esd", Testament.OT, false,
+            aliases = listOf("2 езд", "2 ездр", "2 ездры", "2-я ездры", "2-я книга ездры", "2 книга ездры", "1esd")),
+        BookInfo(18, "Товит", "Тов", "Tob", Testament.OT, false,
+            aliases = listOf("тов", "товит", "товита", "книга товита", "tob", "tobit")),
+        BookInfo(19, "Иудифь", "Иудф", "Jdt", Testament.OT, false,
+            aliases = listOf("иудф", "иудиф", "иудифь", "иудифи", "книга иудифи", "jdt", "judith")),
+        BookInfo(20, "Есфирь", "Есф", "Esth", Testament.OT, true,
+            aliases = listOf("есф", "есфирь", "есфири", "книга есфири", "книга есфирь", "esth", "est")),
+        BookInfo(21, "Иов", "Иов", "Job", Testament.OT, true,
+            aliases = listOf("иов", "иова", "книга иова", "job", "jb")),
+        BookInfo(22, "Псалтирь", "Пс", "Ps", Testament.OT, true,
+            aliases = listOf("пс", "псалт", "псалтирь", "псалтырь", "псалмы", "псалмов", "книга псалмов", "ps", "psa", "psalm", "psalms")),
+        BookInfo(23, "Притчи", "Притч", "Prov", Testament.OT, true,
+            aliases = listOf("притч", "прит", "притчи", "притчи соломона", "книга притчей", "книга притчей соломоновых", "притчей соломоновых", "prov", "pr")),
+        BookInfo(24, "Екклесиаст", "Еккл", "Eccl", Testament.OT, true,
+            aliases = listOf("еккл", "эккл", "ек", "екклесиаст", "екклезиаст", "книга екклесиаста", "проповедник", "eccl", "ecc")),
+        BookInfo(25, "Песнь Песней", "Песн", "Song", Testament.OT, true,
+            aliases = listOf("песн", "песнь", "песня", "песнь песней", "песня песней", "песнь песней соломона", "книга песни песней соломона", "песни песней", "song", "sos", "sng")),
+        BookInfo(26, "Премудрость Соломона", "Прем", "Wis", Testament.OT, false,
+            aliases = listOf("прем", "прем сол", "премудр", "премудрость соломона", "книга премудрости соломона", "премудрости соломона", "wis", "wisdom")),
+        BookInfo(27, "Премудрость Иисуса, сына Сирахова", "Сир", "Sir", Testament.OT, false,
+            aliases = listOf("сир", "сирах", "сираха", "прем иис", "премудрость иисуса сына сирахова", "книга премудрости иисуса сына сирахова", "иисуса сына сирахова", "sir", "sirach")),
+        BookInfo(28, "Исаия", "Ис", "Isa", Testament.OT, true,
+            aliases = listOf("ис", "исаия", "исайя", "исаии", "книга пророка исаии", "пророка исаии", "isa", "isaiah")),
+        BookInfo(29, "Иеремия", "Иер", "Jer", Testament.OT, true,
+            aliases = listOf("иер", "иерем", "иеремия", "иеремии", "книга пророка иеремии", "пророка иеремии", "jer", "jeremiah")),
+        BookInfo(30, "Плач Иеремии", "Плач", "Lam", Testament.OT, true,
+            aliases = listOf("плач", "плач иер", "плач иеремии", "книга плач иеремии", "lam", "lamentations")),
+        BookInfo(31, "Послание Иеремии", "Посл Иер", "EpJer", Testament.OT, false,
+            aliases = listOf("посл иер", "послание иеремии", "epjer")),
+        BookInfo(32, "Варух", "Вар", "Bar", Testament.OT, false,
+            aliases = listOf("вар", "варух", "варуха", "книга варуха", "книга пророка варуха", "bar", "baruch")),
+        BookInfo(33, "Иезекииль", "Иез", "Ezek", Testament.OT, true,
+            aliases = listOf("иез", "иезек", "иезекииль", "иезекииля", "книга пророка иезекииля", "пророка иезекииля", "ezek", "eze")),
+        BookInfo(34, "Даниил", "Дан", "Dan", Testament.OT, true,
+            aliases = listOf("дан", "даниил", "даниила", "книга пророка даниила", "пророка даниила", "dan", "daniel")),
+        BookInfo(35, "Осия", "Ос", "Hos", Testament.OT, true,
+            aliases = listOf("ос", "осия", "осии", "книга пророка осии", "пророка осии", "hos", "hosea")),
+        BookInfo(36, "Иоиль", "Иоил", "Joel", Testament.OT, true,
+            aliases = listOf("иоил", "иоиль", "иоиля", "книга пророка иоиля", "пророка иоиля", "joel")),
+        BookInfo(37, "Амос", "Ам", "Amos", Testament.OT, true,
+            aliases = listOf("ам", "амос", "амоса", "книга пророка амоса", "пророка амоса", "amos")),
+        BookInfo(38, "Авдий", "Авд", "Obad", Testament.OT, true, isSingleChapter = true,
+            aliases = listOf("авд", "авдий", "авдия", "книга пророка авдия", "пророка авдия", "obad", "ob")),
+        BookInfo(39, "Иона", "Ион", "Jonah", Testament.OT, true,
+            aliases = listOf("ион", "иона", "ионы", "книга пророка ионы", "пророка ионы", "jonah", "jon")),
+        BookInfo(40, "Михей", "Мих", "Mic", Testament.OT, true,
+            aliases = listOf("мих", "михей", "михея", "книга пророка михея", "пророка михея", "mic", "micah")),
+        BookInfo(41, "Наум", "Наум", "Nah", Testament.OT, true,
+            aliases = listOf("наум", "наума", "книга пророка наума", "пророка наума", "nah", "nahum")),
+        BookInfo(42, "Аввакум", "Авв", "Hab", Testament.OT, true,
+            aliases = listOf("авв", "аввак", "аввакум", "аввакума", "книга пророка аввакума", "пророка аввакума", "hab", "habakkuk")),
+        BookInfo(43, "Софония", "Соф", "Zeph", Testament.OT, true,
+            aliases = listOf("соф", "софония", "софонии", "книга пророка софонии", "пророка софонии", "zeph", "zep")),
+        BookInfo(44, "Аггей", "Агг", "Hag", Testament.OT, true,
+            aliases = listOf("агг", "аггей", "аггея", "книга пророка аггея", "пророка аггея", "hag", "haggai")),
+        BookInfo(45, "Захария", "Зах", "Zech", Testament.OT, true,
+            aliases = listOf("зах", "захар", "захария", "захарии", "книга пророка захарии", "пророка захарии", "zech", "zec")),
+        BookInfo(46, "Малахия", "Мал", "Mal", Testament.OT, true,
+            aliases = listOf("мал", "малах", "малахия", "малахии", "книга пророка малахии", "пророка малахии", "mal", "malachi")),
+        BookInfo(47, "1 Маккавейская", "1 Мак", "1Macc", Testament.OT, false,
+            aliases = listOf("1 мак", "1 макк", "1 маккавейская", "1-я маккавейская", "1-я книга маккавейская", "1 книга маккавейская", "1macc", "1mac")),
+        BookInfo(48, "2 Маккавейская", "2 Мак", "2Macc", Testament.OT, false,
+            aliases = listOf("2 мак", "2 макк", "2 маккавейская", "2-я маккавейская", "2-я книга маккавейская", "2 книга маккавейская", "2macc", "2mac")),
+        BookInfo(49, "3 Маккавейская", "3 Мак", "3Macc", Testament.OT, false,
+            aliases = listOf("3 мак", "3 макк", "3 маккавейская", "3-я маккавейская", "3-я книга маккавейская", "3 книга маккавейская", "3macc", "3mac")),
+        BookInfo(50, "3 Ездры", "3 Езд", "2Esd", Testament.OT, false,
+            aliases = listOf("3 езд", "3 ездр", "3 ездры", "3-я ездры", "3-я книга ездры", "3 книга ездры", "2esd")),
+
+        // === НОВЫЙ ЗАВЕТ: 51..77 (синодальный порядок) ===
+        BookInfo(51, "От Матфея", "Мф", "Matt", Testament.NT, true,
+            aliases = listOf("мф", "матф", "мат", "матфей", "матфея", "от матфея", "евангелие от матфея", "святое благовествование от матфея", "от матфея святое благовествование", "matt", "mt")),
+        BookInfo(52, "От Марка", "Мк", "Mark", Testament.NT, true,
+            aliases = listOf("мк", "мар", "марк", "марка", "от марка", "евангелие от марка", "святое благовествование от марка", "от марка святое благовествование", "mark", "mk")),
+        BookInfo(53, "От Луки", "Лк", "Luke", Testament.NT, true,
+            aliases = listOf("лк", "лук", "лука", "луки", "от луки", "евангелие от луки", "святое благовествование от луки", "от луки святое благовествование", "luke", "lk")),
+        BookInfo(54, "От Иоанна", "Ин", "John", Testament.NT, true,
+            aliases = listOf("ин", "иоан", "иоанн", "иоанна", "от иоанна", "евангелие от иоанна", "святое благовествование от иоанна", "от иоанна святое благовествование", "john", "jn")),
+        BookInfo(55, "Деяния", "Деян", "Acts", Testament.NT, true,
+            aliases = listOf("деян", "деяния", "деяния апостолов", "деяния святых апостолов", "acts", "ac")),
+        BookInfo(56, "Иакова", "Иак", "Jas", Testament.NT, true,
+            aliases = listOf("иак", "иаков", "иакова", "послание иакова", "соборное послание иакова", "соборное послание святого апостола иакова", "jas", "james")),
+        BookInfo(57, "1 Петра", "1 Пет", "1Pet", Testament.NT, true,
+            aliases = listOf("1 пет", "1 петр", "1 петра", "1-е петра", "1-е послание петра", "1 послание петра", "1-е соборное послание святого апостола петра", "1pet", "1pe")),
+        BookInfo(58, "2 Петра", "2 Пет", "2Pet", Testament.NT, true,
+            aliases = listOf("2 пет", "2 петр", "2 петра", "2-е петра", "2-е послание петра", "2 послание петра", "2-е соборное послание святого апостола петра", "2pet", "2pe")),
+        BookInfo(59, "1 Иоанна", "1 Ин", "1John", Testament.NT, true,
+            aliases = listOf("1 ин", "1 иоан", "1 иоанна", "1-е иоанна", "1-е послание иоанна", "1 послание иоанна", "1-е соборное послание святого апостола иоанна богослова", "1john", "1jn")),
+        BookInfo(60, "2 Иоанна", "2 Ин", "2John", Testament.NT, true, isSingleChapter = true,
+            aliases = listOf("2 ин", "2 иоан", "2 иоанна", "2-е иоанна", "2-е послание иоанна", "2 послание иоанна", "2-е соборное послание святого апостола иоанна богослова", "2john", "2jn")),
+        BookInfo(61, "3 Иоанна", "3 Ин", "3John", Testament.NT, true, isSingleChapter = true,
+            aliases = listOf("3 ин", "3 иоан", "3 иоанна", "3-е иоанна", "3-е послание иоанна", "3 послание иоанна", "3-е соборное послание святого апостола иоанна богослова", "3john", "3jn")),
+        BookInfo(62, "Иуды", "Иуд", "Jude", Testament.NT, true, isSingleChapter = true,
+            aliases = listOf("иуд", "иуда", "иуды", "послание иуды", "соборное послание иуды", "соборное послание святого апостола иуды", "jude", "jud")),
+        BookInfo(63, "Римлянам", "Рим", "Rom", Testament.NT, true,
+            aliases = listOf("рим", "римл", "римлянам", "к римлянам", "послание к римлянам", "послание святого апостола павла к римлянам", "rom", "romans")),
+        BookInfo(64, "1 Коринфянам", "1 Кор", "1Cor", Testament.NT, true,
+            aliases = listOf("1 кор", "1 коринфянам", "1 к коринфянам", "1-е коринфянам", "1-е послание к коринфянам", "1 послание к коринфянам", "1-е послание святого апостола павла к коринфянам", "1cor", "1co")),
+        BookInfo(65, "2 Коринфянам", "2 Кор", "2Cor", Testament.NT, true,
+            aliases = listOf("2 кор", "2 коринфянам", "2 к коринфянам", "2-е коринфянам", "2-е послание к коринфянам", "2 послание к коринфянам", "2-е послание святого апостола павла к коринфянам", "2cor", "2co")),
+        BookInfo(66, "Галатам", "Гал", "Gal", Testament.NT, true,
+            aliases = listOf("гал", "галатам", "к галатам", "послание к галатам", "послание святого апостола павла к галатам", "gal", "galatians")),
+        BookInfo(67, "Ефесянам", "Еф", "Eph", Testament.NT, true,
+            aliases = listOf("еф", "ефес", "ефесянам", "к ефесянам", "послание к ефесянам", "послание святого апостола павла к ефесянам", "eph", "ephesians")),
+        BookInfo(68, "Филиппийцам", "Флп", "Phil", Testament.NT, true,
+            aliases = listOf("флп", "фил", "филип", "филиппийцам", "к филиппийцам", "послание к филиппийцам", "послание святого апостола павла к филиппийцам", "phil", "php")),
+        BookInfo(69, "Колоссянам", "Кол", "Col", Testament.NT, true,
+            aliases = listOf("кол", "колос", "колоссянам", "к колоссянам", "послание к колоссянам", "послание святого апостола павла к колоссянам", "col", "colossians")),
+        BookInfo(70, "1 Фессалоникийцам", "1 Фес", "1Thess", Testament.NT, true,
+            aliases = listOf("1 фес", "1 фесс", "1 сол", "1 фессалоникийцам", "1 солунянам", "1-е фессалоникийцам", "1-е солунянам", "1-е послание к фессалоникийцам", "1 послание к фессалоникийцам", "1-е послание к солунянам", "1thess", "1th")),
+        BookInfo(71, "2 Фессалоникийцам", "2 Фес", "2Thess", Testament.NT, true,
+            aliases = listOf("2 фес", "2 фесс", "2 сол", "2 фессалоникийцам", "2 солунянам", "2-е фессалоникийцам", "2-е солунянам", "2-е послание к фессалоникийцам", "2 послание к фессалоникийцам", "2-е послание к солунянам", "2thess", "2th")),
+        BookInfo(72, "1 Тимофею", "1 Тим", "1Tim", Testament.NT, true,
+            aliases = listOf("1 тим", "1 тимофею", "1 к тимофею", "1-е тимофею", "1-е послание к тимофею", "1 послание к тимофею", "1tim", "1ti")),
+        BookInfo(73, "2 Тимофею", "2 Тим", "2Tim", Testament.NT, true,
+            aliases = listOf("2 тим", "2 тимофею", "2 к тимофею", "2-е тимофею", "2-е послание к тимофею", "2 послание к тимофею", "2tim", "2ti")),
+        BookInfo(74, "Титу", "Тит", "Titus", Testament.NT, true,
+            aliases = listOf("тит", "титу", "к титу", "послание к титу", "послание святого апостола павла к титу", "titus", "tit")),
+        BookInfo(75, "Филимону", "Флм", "Phlm", Testament.NT, true, isSingleChapter = true,
+            aliases = listOf("флм", "филим", "филимону", "к филимону", "послание к филимону", "послание святого апостола павла к филимону", "phlm", "phm")),
+        BookInfo(76, "Евреям", "Евр", "Heb", Testament.NT, true,
+            aliases = listOf("евр", "евреям", "к евреям", "послание к евреям", "послание святого апостола павла к евреям", "heb", "hebrews")),
+        BookInfo(77, "Откровение", "Откр", "Rev", Testament.NT, true,
+            aliases = listOf("откр", "отк", "апок", "откровение", "апокалипсис", "откровение иоанна богослова", "откровение святого иоанна богослова", "откровение иоанна", "rev", "revelation"))
     )
 
-    val edges: List<CrossRefEdge> = listOf(
-        // Сотворение и Логос
-        edge(1, 1, 1, 54, 1, 1, 260),      // Быт 1:1 <-> Ин 1:1
-        edge(1, 1, 1, 76, 11, 3, 180),     // Быт 1:1 <-> Евр 11:3
-        edge(1, 1, 1, 77, 21, 1, 150),     // Быт 1:1 <-> Откр 21:1
-        edge(1, 1, 3, 65, 4, 6, 165),      // Быт 1:3 <-> 2 Кор 4:6
-        edge(1, 1, 26, 54, 1, 3, 130),     // Быт 1:26 <-> Ин 1:3
-        edge(1, 3, 15, 66, 4, 4, 145),     // Быт 3:15 <-> Гал 4:4
-        edge(1, 12, 3, 66, 3, 8, 175),     // Быт 12:3 <-> Гал 3:8
-        edge(1, 22, 8, 54, 1, 29, 140),    // Быт 22:8 <-> Ин 1:29
+    val byId: Map<Int, BookInfo> = all.associateBy { it.id }
 
-        // Закон и пророчества Пятикнижия
-        edge(2, 12, 46, 54, 19, 36, 170),  // Исх 12:46 <-> Ин 19:36
-        edge(5, 6, 5, 51, 22, 37, 210),    // Втор 6:5 <-> Мф 22:37
-        edge(5, 8, 3, 51, 4, 4, 195),      // Втор 8:3 <-> Мф 4:4
-        edge(5, 18, 15, 55, 3, 22, 160),   // Втор 18:15 <-> Деян 3:22
+    private val aliasMap: Map<String, BookInfo> by lazy {
+        val map = LinkedHashMap<String, BookInfo>()
+        for (book in all) {
+            val candidates = buildList {
+                add(book.name)
+                add(book.shortName)
+                add(book.osis)
+                addAll(book.aliases)
+            }
+            for (raw in candidates) {
+                val norm = normalizeTitle(raw)
+                map.putIfAbsent(norm, book)
+                map.putIfAbsent(norm.replace(" ", ""), book)
+            }
+        }
+        map
+    }
 
-        // Псалтирь (синодальная нумерация)
-        edge(22, 15, 10, 55, 2, 27, 190),  // Пс 15:10 <-> Деян 2:27
-        edge(22, 21, 1, 51, 27, 46, 250),  // Пс 21:1 <-> Мф 27:46
-        edge(22, 21, 19, 54, 19, 24, 185), // Пс 21:19 <-> Ин 19:24
-        edge(22, 22, 1, 54, 10, 11, 200),  // Пс 22:1 <-> Ин 10:11
-        edge(22, 109, 1, 51, 22, 44, 225), // Пс 109:1 <-> Мф 22:44
-        edge(22, 115, 1, 65, 4, 13, 145),  // Пс 115:1 <-> 2 Кор 4:13
-        edge(22, 117, 22, 51, 21, 42, 215),// Пс 117:22 <-> Мф 21:42
+    private val orderedPatterns: List<Pair<String, BookInfo>> by lazy {
+        val list = mutableListOf<Pair<String, BookInfo>>()
+        for (book in all) {
+            val names = (listOf(book.name) + book.aliases).map { normalizeTitle(it) }
+            for (n in names) {
+                if (n.length >= 4) {
+                    list.add(n to book)
+                }
+            }
+        }
+        list.sortedByDescending { it.first.length }
+    }
 
-        // Пророки -> Евангелия и Послания
-        edge(28, 7, 14, 51, 1, 23, 240),   // Ис 7:14 <-> Мф 1:23
-        edge(28, 9, 6, 53, 2, 11, 205),    // Ис 9:6 <-> Лк 2:11
-        edge(28, 40, 3, 51, 3, 3, 190),    // Ис 40:3 <-> Мф 3:3
-        edge(28, 53, 4, 51, 8, 17, 220),   // Ис 53:4 <-> Мф 8:17
-        edge(28, 53, 5, 57, 2, 24, 235),   // Ис 53:5 <-> 1 Пет 2:24
-        edge(28, 53, 7, 55, 8, 32, 210),   // Ис 53:7 <-> Деян 8:32
-        edge(28, 53, 9, 51, 27, 57, 160),  // Ис 53:9 <-> Мф 27:57
-        edge(29, 31, 31, 76, 8, 8, 225),   // Иер 31:31 <-> Евр 8:8
-        edge(33, 36, 26, 54, 3, 5, 155),   // Иез 36:26 <-> Ин 3:5
-        edge(34, 7, 13, 51, 26, 64, 185),  // Дан 7:13 <-> Мф 26:64
-        edge(36, 2, 28, 55, 2, 17, 220),   // Иоил 2:28 <-> Деян 2:17
-        edge(40, 5, 2, 51, 2, 6, 230),     // Мих 5:2 <-> Мф 2:6
-        edge(45, 9, 9, 51, 21, 5, 200),    // Зах 9:9 <-> Мф 21:5
-        edge(45, 11, 12, 51, 26, 15, 175), // Зах 11:12 <-> Мф 26:15
-        edge(46, 3, 1, 51, 11, 10, 180),   // Мал 3:1 <-> Мф 11:10
+    fun getById(id: Int): BookInfo? = byId[id]
 
-        // Связи внутри Нового Завета
-        edge(54, 3, 16, 63, 5, 8, 230),    // Ин 3:16 <-> Рим 5:8
-        edge(64, 13, 4, 59, 4, 8, 170)     // 1 Кор 13:4 <-> 1 Ин 4:8
+    fun formatRef(verseKey: Int, short: Boolean = true): String {
+        val book = byId[keyBookId(verseKey)]
+        val name = if (short) book?.shortName else book?.name
+        return "${name ?: "Кн.${keyBookId(verseKey)}"} ${keyChapter(verseKey)}:${keyVerse(verseKey)}"
+    }
+
+    fun formatBookChapter(bookId: Int, chapter: Int, short: Boolean = false): String {
+        val book = byId[bookId]
+        val name = if (short) book?.shortName else book?.name
+        return "${name ?: "Кн.$bookId"} $chapter"
+    }
+
+    /** Нормализация для полнотекстового поиска: нижний регистр ru, ё -> е. */
+    fun normalizeForSearch(text: String): String =
+        text.lowercase(RU_LOCALE)
+            .replace('ё', 'е')
+            .replace('\u00A0', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    /** Нормализация заголовка книги: ё -> е, замена числительных и римских цифр в начале. */
+    fun normalizeTitle(raw: String): String {
+        var s = raw.lowercase(RU_LOCALE)
+            .replace('ё', 'е')
+            .replace('\u00A0', ' ')
+            .replace(Regex("[.,;:!?\"'«»()\\[\\]—–-]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        s = s.replace(Regex("^перв(ая|ое|ый)\\b"), "1")
+        s = s.replace(Regex("^втор(ая|ое|ой)\\b"), "2")
+        s = s.replace(Regex("^трет(ья|ье|ий)\\b"), "3")
+        s = s.replace(Regex("^четверт(ая|ое|ый)\\b"), "4")
+        s = s.replace(Regex("^пят(ая|ое|ый)\\b"), "5")
+        s = s.replace(Regex("^iv\\b"), "4")
+        s = s.replace(Regex("^iii\\b"), "3")
+        s = s.replace(Regex("^ii\\b"), "2")
+        s = s.replace(Regex("^i\\b"), "1")
+        s = s.replace(Regex("^([1-4])\\s*(я|е|й)\\b"), "$1")
+        s = s.replace(Regex("\\s+"), " ").trim()
+        return s
+    }
+
+    private val NON_BOOK_HEADERS = listOf(
+        "ветхий завет",
+        "новый завет",
+        "пятикнижие",
+        "неканонические книги",
+        "книги исторические",
+        "книги учительные",
+        "книги пророческие",
+        "соборные послания",
+        "послания апостола павла",
+        "святое евангелие",
+        "оглавление",
+        "примечания",
+        "предисловие",
+        "от переводчика",
+        "содержание"
     )
+
+    fun isSectionGroupHeader(rawTitle: String): Boolean {
+        val norm = normalizeTitle(rawTitle)
+        return NON_BOOK_HEADERS.any { norm == it }
+    }
+
+    /** Ищет книгу по заголовку секции FB2 (например: "1-я книга Царств", "Евангелие от Иоанна"). */
+    fun findBookByTitle(rawTitle: String): BookInfo? {
+        val norm = normalizeTitle(rawTitle)
+        if (norm.isEmpty() || isSectionGroupHeader(norm)) return null
+        if (norm.length > 90) return null
+
+        // Защита от путаницы "Псалом 22" -> книга "Псалтирь"
+        if (Regex("^псалом\\s+\\d+").matches(norm)) return null
+        if (Regex("^глава\\s+\\d+").matches(norm)) return null
+
+        aliasMap[norm]?.let { return it }
+        aliasMap[norm.replace(" ", "")]?.let { return it }
+
+        val withoutLeadBook = norm
+            .replace(Regex("^книга\\s+"), "")
+            .replace(Regex("^святое\\s+благовествование\\s+"), "")
+            .replace(Regex("^святого\\s+апостола\\s+"), "")
+            .trim()
+        aliasMap[withoutLeadBook]?.let { return it }
+
+        for ((pattern, book) in orderedPatterns) {
+            if (norm == pattern || norm.contains(" $pattern ") ||
+                norm.startsWith("$pattern ") || norm.endsWith(" $pattern")
+            ) {
+                return book
+            }
+        }
+        return null
+    }
+
+    /** Ищет книгу по короткому сокращению из строки поиска. */
+    fun findBookByAlias(rawAlias: String): BookInfo? {
+        val norm = normalizeTitle(rawAlias)
+        if (norm.isEmpty()) return null
+        return aliasMap[norm] ?: aliasMap[norm.replace(" ", "")]
+    }
+
+    private val DIRECT_REF_REGEX = Regex(
+        """^\s*([1-4]?\s*[А-Яа-яЁёA-Za-z.]+(?:\s+[А-Яа-яЁёA-Za-z.]+)?)\s+(\d{1,3})(?:[:.,\s]+(\d{1,3}))?(?:\s*[-–]\s*\d{1,3})?\s*$"""
+    )
+
+    /** Распознаёт прямые ссылки: "Ин 3:16", "Мф 5", "Быт 1:1", "Пс 22", "1 Кор 13:4". */
+    fun parseDirectReference(query: String): ParsedReference? {
+        val trimmed = query.trim()
+        if (trimmed.length < 3) return null
+        val match = DIRECT_REF_REGEX.matchEntire(trimmed) ?: return null
+        val rawBook = match.groupValues[1]
+        val firstNum = match.groupValues[2].toIntOrNull() ?: return null
+        val secondNum = match.groupValues[3].takeIf { it.isNotEmpty() }?.toIntOrNull()
+        val book = findBookByAlias(rawBook) ?: return null
+        if (firstNum <= 0 || firstNum >= 1000) return null
+        if (secondNum != null && (secondNum <= 0 || secondNum >= 1000)) return null
+
+        // Для одноглавых книг (Авдий, Флм, 2 Ин, 3 Ин, Иуды): "Иуд 5" -> глава 1, стих 5
+        return if (book.isSingleChapter && secondNum == null && firstNum > 1) {
+            ParsedReference(book.id, 1, firstNum)
+        } else {
+            ParsedReference(book.id, firstNum, secondNum)
+        }
+    }
+
+    /**
+     * Таблица смещения Псалмов: масоретская/протестантская -> синодальная (LXX).
+     * Продублирована из scripts/build_crossrefs.py для удобства и прозрачности.
+     */
+    fun convertPsalmMtToSynodal(mtChapter: Int, mtVerse: Int): Pair<Int, Int> = when {
+        mtChapter in 1..8 -> mtChapter to mtVerse
+        mtChapter == 9 -> 9 to mtVerse
+        mtChapter == 10 -> 9 to (mtVerse + 21)
+        mtChapter in 11..113 -> (mtChapter - 1) to mtVerse
+        mtChapter == 114 -> 113 to mtVerse
+        mtChapter == 115 -> 113 to (mtVerse + 8)
+        mtChapter == 116 && mtVerse <= 9 -> 114 to mtVerse
+        mtChapter == 116 -> 115 to (mtVerse - 9)
+        mtChapter in 117..146 -> (mtChapter - 1) to mtVerse
+        mtChapter == 147 && mtVerse <= 11 -> 146 to mtVerse
+        mtChapter == 147 -> 147 to (mtVerse - 11)
+        else -> mtChapter to mtVerse
+    }
 }
