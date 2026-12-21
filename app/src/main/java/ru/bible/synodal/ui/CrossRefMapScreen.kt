@@ -3,6 +3,7 @@ package ru.bible.synodal.ui
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
+import android.graphics.Path as AndroidPath
 import android.graphics.RectF
 import android.graphics.Typeface
 import androidx.compose.animation.AnimatedVisibility
@@ -61,7 +62,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -75,8 +75,10 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
@@ -98,6 +100,7 @@ import ru.bible.synodal.data.ArcGraphData
 import ru.bible.synodal.data.BibleBooks
 import ru.bible.synodal.data.CrossRefItem
 import ru.bible.synodal.ui.theme.BiblePalette
+import java.util.Locale
 import java.util.Random
 import kotlin.math.PI
 import kotlin.math.abs
@@ -137,17 +140,23 @@ private data class SelectedNodeInfo(
     val isLoading: Boolean
 )
 
-private data class CachedArcLayer(
+private data class CachedViewportLayer(
     val bitmap: ImageBitmap,
-    val overviewDrawnCount: Int,
-    val totalMatchingCount: Int,
-    val minOverviewWeight: Int
+    val zoom: Float,
+    val panX: Float,
+    val panY: Float,
+    val filterMode: ArcFilterMode,
+    val bookFilter: Int?,
+    val threshold: Float,
+    val totalMatchingCount: Int
 )
 
 private val MAJOR_BOOK_LABELS = setOf(
     1, 2, 5, 9, 13, 21, 22, 23, 28, 29, 33, 34, 46,
     51, 52, 53, 54, 55, 63, 64, 66, 76, 77
 )
+
+private const val MAX_ZOOM = 25f
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -165,7 +174,6 @@ fun CrossRefMapScreen(
         viewModel.ensureArcDataLoaded()
     }
 
-    // Детерминированные звёзды на фоне (без аллокаций на каждый кадр)
     val stars = remember {
         val rnd = Random(42L)
         List(140) {
@@ -180,7 +188,7 @@ fun CrossRefMapScreen(
 
     var filterMode by remember { mutableStateOf(ArcFilterMode.ALL) }
     var selectedBookId by remember { mutableStateOf<Int?>(null) }
-    var densityThreshold by remember { mutableFloatStateOf(0.25f) } // 0 = максимум связей, 1 = только главные
+    var densityThreshold by remember { mutableFloatStateOf(0.25f) }
     var showThresholdSlider by remember { mutableStateOf(false) }
     var showBookPicker by remember { mutableStateOf(false) }
 
@@ -189,23 +197,28 @@ fun CrossRefMapScreen(
     var panX by remember { mutableFloatStateOf(0f) }
     var panY by remember { mutableFloatStateOf(0f) }
 
-    var cachedLayer by remember { mutableStateOf<CachedArcLayer?>(null) }
+    var cachedLayer by remember { mutableStateOf<CachedViewportLayer?>(null) }
     var isRenderingLayer by remember { mutableStateOf(false) }
 
     var selectedNode by remember { mutableStateOf<SelectedNodeInfo?>(null) }
     var activeFlight by remember { mutableStateOf<ArcFlight?>(null) }
     val flightProgress = remember { Animatable(0f) }
 
-    // Фоновая сборка кэш-Bitmap для плавных 60 fps даже на 185 000+ связях
-    LaunchedEffect(arcData, filterMode, selectedBookId, densityThreshold, canvasSize) {
+    LaunchedEffect(arcData, filterMode, selectedBookId, densityThreshold, canvasSize, zoom, panX, panY) {
         val data = arcData ?: return@LaunchedEffect
         if (canvasSize.width < 50 || canvasSize.height < 50) return@LaunchedEffect
+        if (cachedLayer != null) {
+            delay(100L)
+        }
         isRenderingLayer = true
         val built = withContext(Dispatchers.Default) {
-            buildCachedArcLayer(
+            buildViewportVectorLayer(
                 data = data,
                 screenW = canvasSize.width,
                 screenH = canvasSize.height,
+                zoom = zoom,
+                panX = panX,
+                panY = panY,
                 filterMode = filterMode,
                 bookFilter = selectedBookId,
                 threshold = densityThreshold
@@ -215,7 +228,6 @@ fun CrossRefMapScreen(
         isRenderingLayer = false
     }
 
-    // Запуск анимации светящейся точки по выбранной дуге -> переход во вкладку «Чтение»
     LaunchedEffect(activeFlight) {
         val flight = activeFlight ?: return@LaunchedEffect
         flightProgress.snapTo(0f)
@@ -233,8 +245,8 @@ fun CrossRefMapScreen(
         val w = canvasSize.width.toFloat()
         val h = canvasSize.height.toFloat()
         if (w <= 0f || h <= 0f || newZoom <= 1.001f) return 0f to 0f
-        val maxPanX = (w * (newZoom - 1f)) * 0.52f
-        val maxPanY = (h * (newZoom - 1f)) * 0.40f
+        val maxPanX = (w * (newZoom - 1f)) * 0.54f
+        val maxPanY = (h * (newZoom - 1f)) * 0.42f
         return rx.coerceIn(-maxPanX, maxPanX) to ry.coerceIn(-maxPanY, maxPanY)
     }
 
@@ -307,7 +319,6 @@ fun CrossRefMapScreen(
                 )
             )
     ) {
-        // === Главный интерактивный Canvas ===
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -318,7 +329,7 @@ fun CrossRefMapScreen(
                         val w = latestSize.width.toFloat()
                         val h = latestSize.height.toFloat()
                         val oldZoom = latestZoom
-                        val newZoom = (oldZoom * gestureZoom).coerceIn(1f, 14f)
+                        val newZoom = (oldZoom * gestureZoom).coerceIn(1f, MAX_ZOOM)
                         val ratio = newZoom / oldZoom
                         val cx = w * 0.5f
                         val cy = h * 0.5f
@@ -337,8 +348,9 @@ fun CrossRefMapScreen(
                             val w = latestSize.width.toFloat()
                             val h = latestSize.height.toFloat()
                             val targetZoom = when {
-                                latestZoom < 2.2f -> 3.8f
-                                latestZoom < 6.0f -> 8.0f
+                                latestZoom < 2.4f -> 4.0f
+                                latestZoom < 7.0f -> 10.0f
+                                latestZoom < 16.0f -> 20.0f
                                 else -> 1f
                             }
                             if (targetZoom == 1f) {
@@ -371,33 +383,6 @@ fun CrossRefMapScreen(
             val horizonY = h * 0.50f
             val maxArcHeight = (h * 0.42f).coerceAtLeast(80f)
 
-            // 1. Звёздное небо
-            for (st in stars) {
-                drawCircle(
-                    color = Color(0xFFD6E4FF).copy(alpha = st.alpha),
-                    radius = st.radiusPx,
-                    center = Offset(st.xFrac * w, st.yFrac * h)
-                )
-            }
-
-            // Мягкое горизонтальное свечение центра линии
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color.Transparent,
-                        Color(0xFF1F4C8A).copy(alpha = 0.16f),
-                        Color(0xFF56C2F5).copy(alpha = 0.14f),
-                        Color(0xFF4F2B7A).copy(alpha = 0.12f),
-                        Color.Transparent
-                    ),
-                    startY = horizonY - h * 0.14f,
-                    endY = horizonY + h * 0.14f
-                ),
-                topLeft = Offset(0f, horizonY - h * 0.14f),
-                size = Size(w, h * 0.28f)
-            )
-
-            // Функции преобразования мировых координат в экранные
             fun toScreenX(normX: Float): Float {
                 val worldX = padX + normX * usableW
                 return (worldX - w * 0.5f) * zoom + w * 0.5f + panX
@@ -407,97 +392,96 @@ fun CrossRefMapScreen(
                 return (worldY - h * 0.5f) * zoom + h * 0.5f + panY
             }
 
-            val isDimmed = selectedNode != null || activeFlight != null
+            val screenHorizonY = toScreenY(horizonY)
 
-            // 2. Предрендеренный Bitmap обзорного слоя (гистограмма плотности + радужные дуги)
-            val layer = cachedLayer
-            if (layer != null) {
-                val destLeft = ((-w * 0.5f) * zoom + w * 0.5f + panX).roundToInt()
-                val destTop = ((-h * 0.5f) * zoom + h * 0.5f + panY).roundToInt()
-                val destW = (w * zoom).roundToInt()
-                val destH = (h * zoom).roundToInt()
-                drawImage(
-                    image = layer.bitmap,
-                    dstOffset = IntOffset(destLeft, destTop),
-                    dstSize = IntSize(destW, destH),
-                    alpha = if (isDimmed) 0.22f else 1f
+            for (st in stars) {
+                drawCircle(
+                    color = Color(0xFFD6E4FF).copy(alpha = st.alpha),
+                    radius = st.radiusPx,
+                    center = Offset(st.xFrac * w, st.yFrac * h)
                 )
             }
 
-            // 3. Дополнительный LOD-слой при сильном приближении (дорисовывает мелкие связи)
-            val data = arcData
-            if (data != null && layer != null && zoom > 1.7f && !isDimmed &&
-                layer.totalMatchingCount > layer.overviewDrawnCount
-            ) {
-                val liveLimit = 1400
-                var drawn = 0
-                val n = data.fromKeys.size
-                val screenHorizonY = toScreenY(horizonY)
-                val minW = computeMinWeight(data.maxWeight, densityThreshold)
-                for (i in 0 until n) {
-                    val weight = data.weights[i]
-                    if (weight < minW) break
-                    if (weight > layer.minOverviewWeight) continue
-                    val fk = data.fromKeys[i]
-                    val tk = data.toKeys[i]
-                    if (!matchesArcFilter(fk, tk, filterMode, selectedBookId)) continue
-                    val nx1 = resolveNormX(data, fk)
-                    val nx2 = resolveNormX(data, tk)
-                    val sx1 = toScreenX(nx1)
-                    val sx2 = toScreenX(nx2)
-                    if (max(sx1, sx2) < -20f || min(sx1, sx2) > w + 20f) continue
-                    val leftX = min(sx1, sx2)
-                    val rightX = max(sx1, sx2)
-                    val radius = (rightX - leftX) * 0.5f
-                    if (radius < 1.2f) continue
-                    val ry = min(radius, maxArcHeight * zoom)
-                    val arcColor = arcSpectrumColor(abs(nx2 - nx1)).copy(alpha = 0.28f)
-                    drawArc(
-                        color = arcColor,
-                        startAngle = 0f,
-                        sweepAngle = 180f,
-                        useCenter = false,
-                        topLeft = Offset(leftX, screenHorizonY - ry),
-                        size = Size(radius * 2f, ry * 2f),
-                        style = Stroke(width = 1.0f)
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        Color(0xFF1F4C8A).copy(alpha = 0.16f),
+                        Color(0xFF56C2F5).copy(alpha = 0.14f),
+                        Color(0xFF4F2B7A).copy(alpha = 0.12f),
+                        Color.Transparent
+                    ),
+                    startY = screenHorizonY - h * 0.14f,
+                    endY = screenHorizonY + h * 0.14f
+                ),
+                topLeft = Offset(0f, screenHorizonY - h * 0.14f),
+                size = Size(w, h * 0.28f)
+            )
+
+            val isDimmed = selectedNode != null || activeFlight != null
+
+            val layer = cachedLayer
+            val layerExactMatch = layer != null &&
+                layer.filterMode == filterMode &&
+                layer.bookFilter == selectedBookId &&
+                abs(layer.threshold - densityThreshold) < 0.001f &&
+                abs(layer.zoom - zoom) < 0.004f &&
+                abs(layer.panX - panX) < 1.5f &&
+                abs(layer.panY - panY) < 1.5f
+
+            if (layerExactMatch && layer != null) {
+                drawImage(
+                    image = layer.bitmap,
+                    dstOffset = IntOffset.Zero,
+                    dstSize = IntSize(w.roundToInt(), h.roundToInt()),
+                    alpha = if (isDimmed) 0.22f else 1f
+                )
+            } else {
+                val data = arcData
+                if (data != null) {
+                    drawLiveVectorPreview(
+                        data = data,
+                        w = w,
+                        h = h,
+                        screenHorizonY = screenHorizonY,
+                        maxArcHeight = maxArcHeight * min(zoom, 8f),
+                        filterMode = filterMode,
+                        bookFilter = selectedBookId,
+                        threshold = densityThreshold,
+                        dimFactor = if (isDimmed) 0.22f else 1f,
+                        toScreenX = ::toScreenX
                     )
-                    drawn++
-                    if (drawn >= liveLimit) break
                 }
             }
 
-            // 4. Светящаяся линия горизонта и границы книг
-            val screenHorizonY = toScreenY(horizonY)
             drawLine(
-                color = Color(0xFF7EC8FF).copy(alpha = if (isDimmed) 0.35f else 0.72f),
-                start = Offset(toScreenX(0f), screenHorizonY),
-                end = Offset(toScreenX(1f), screenHorizonY),
+                color = Color(0xFF7EC8FF).copy(alpha = if (isDimmed) 0.35f else 0.78f),
+                start = Offset(toScreenX(0f).coerceAtLeast(0f), screenHorizonY),
+                end = Offset(toScreenX(1f).coerceAtMost(w), screenHorizonY),
                 strokeWidth = 1.6f
             )
 
-            // Разделитель Ветхого и Нового Заветов (между книгой 50 и 51)
+            val data = arcData
             if (data != null) {
-                val ntBoundary = data.bookStartX[51]
-                val ntX = toScreenX(ntBoundary)
+                val ntX = toScreenX(data.bookStartX[51])
                 if (ntX in -10f..(w + 10f)) {
                     drawLine(
-                        color = Color(0xFFFFD87A).copy(alpha = 0.85f),
+                        color = Color(0xFFFFD87A).copy(alpha = 0.88f),
                         start = Offset(ntX, screenHorizonY - 12f),
                         end = Offset(ntX, screenHorizonY + 12f),
                         strokeWidth = 2.4f
                     )
                 }
 
-                // Подписи книг на оси (больше названий при приближении)
                 val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = android.graphics.Color.argb(if (isDimmed) 105 else 205, 195, 214, 240)
+                    color = android.graphics.Color.argb(if (isDimmed) 105 else 215, 200, 219, 245)
                     textSize = (10f * density).coerceIn(22f, 34f)
                     textAlign = Paint.Align.CENTER
                     typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
                 }
                 val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = android.graphics.Color.argb(90, 140, 175, 220)
-                    strokeWidth = 1.2f
+                    color = android.graphics.Color.argb(100, 145, 180, 225)
+                    strokeWidth = 1.3f
                 }
                 var lastLabelRight = -999f
                 val native = drawContext.canvas.nativeCanvas
@@ -507,9 +491,9 @@ fun CrossRefMapScreen(
                     if (bEnd < -30f || bStart > w + 30f) continue
                     val bookWidthPx = bEnd - bStart
                     if (bookWidthPx >= 6f) {
-                        native.drawLine(bStart, screenHorizonY - 4f, bStart, screenHorizonY + 4f, tickPaint)
+                        native.drawLine(bStart, screenHorizonY - 5f, bStart, screenHorizonY + 5f, tickPaint)
                     }
-                    val shouldLabel = (zoom >= 2.8f && bookWidthPx > 26f) ||
+                    val shouldLabel = (zoom >= 2.6f && bookWidthPx > 24f) ||
                         (b in MAJOR_BOOK_LABELS && bookWidthPx > 14f) ||
                         (selectedBookId == b)
                     if (shouldLabel) {
@@ -524,7 +508,6 @@ fun CrossRefMapScreen(
                 }
             }
 
-            // 5. Подсветка выбранного узла и всех его дуг
             val node = selectedNode
             if (node != null && data != null) {
                 val n = data.fromKeys.size
@@ -538,45 +521,35 @@ fun CrossRefMapScreen(
                     val nx2 = resolveNormX(data, otherKey)
                     val sx1 = toScreenX(nx1)
                     val sx2 = toScreenX(nx2)
-                    val leftX = min(sx1, sx2)
-                    val rightX = max(sx1, sx2)
-                    val radius = (rightX - leftX) * 0.5f
-                    if (radius < 1f) continue
-                    val ry = min(radius, maxArcHeight * zoom)
                     val c = arcSpectrumColor(abs(nx2 - nx1))
-                    // Мягкое свечение + яркая жилка
-                    drawArc(
-                        color = c.copy(alpha = 0.25f),
-                        startAngle = 0f,
-                        sweepAngle = 180f,
-                        useCenter = false,
-                        topLeft = Offset(leftX, screenHorizonY - ry),
-                        size = Size(radius * 2f, ry * 2f),
-                        style = Stroke(width = 7f)
+                    drawCrispVectorArc(
+                        sx1 = sx1,
+                        sx2 = sx2,
+                        screenW = w,
+                        horizonY = screenHorizonY,
+                        maxVerticalR = maxArcHeight * min(zoom, 8f),
+                        color = c.copy(alpha = 0.24f),
+                        strokeWidth = 7f
                     )
-                    drawArc(
+                    drawCrispVectorArc(
+                        sx1 = sx1,
+                        sx2 = sx2,
+                        screenW = w,
+                        horizonY = screenHorizonY,
+                        maxVerticalR = maxArcHeight * min(zoom, 8f),
                         color = c.copy(alpha = 0.96f),
-                        startAngle = 0f,
-                        sweepAngle = 180f,
-                        useCenter = false,
-                        topLeft = Offset(leftX, screenHorizonY - ry),
-                        size = Size(radius * 2f, ry * 2f),
-                        style = Stroke(width = 2.4f)
+                        strokeWidth = 2.4f
                     )
-                    // Маленькая светящаяся точка на целевом стихе
-                    drawCircle(
-                        color = c,
-                        radius = 4.5f,
-                        center = Offset(sx2, screenHorizonY)
-                    )
+                    if (sx2 in -20f..(w + 20f)) {
+                        drawCircle(color = c, radius = 4.5f, center = Offset(sx2, screenHorizonY))
+                    }
                     drawn++
                     if (drawn >= 90) break
                 }
 
-                // Пульсирующая точка выбранного стиха
                 val nodeX = toScreenX(node.normX)
                 drawCircle(
-                    color = Color(0xFFFFFFFF).copy(alpha = 0.24f),
+                    color = Color.White.copy(alpha = 0.24f),
                     radius = 16f,
                     center = Offset(nodeX, screenHorizonY)
                 )
@@ -587,7 +560,6 @@ fun CrossRefMapScreen(
                 )
             }
 
-            // 6. Анимация светящейся точки/волны по выбранной дуге перед переходом к чтению
             val flight = activeFlight
             if (flight != null) {
                 val p = flightProgress.value
@@ -597,38 +569,43 @@ fun CrossRefMapScreen(
                 val rightX = max(sxStart, sxEnd)
                 val cx = (leftX + rightX) * 0.5f
                 val r = ((rightX - leftX) * 0.5f).coerceAtLeast(18f)
-                val ry = min(r, maxArcHeight * zoom)
+                val ry = min(r, maxArcHeight * min(zoom, 8f))
                 val leftToRight = sxStart <= sxEnd
 
-                // Фоновая полупрозрачная дуга
-                drawArc(
-                    color = flight.color.copy(alpha = 0.3f),
-                    startAngle = 0f,
-                    sweepAngle = 180f,
-                    useCenter = false,
-                    topLeft = Offset(cx - r, screenHorizonY - ry),
-                    size = Size(r * 2f, ry * 2f),
-                    style = Stroke(width = 3f)
+                drawCrispVectorArc(
+                    sx1 = sxStart,
+                    sx2 = sxEnd,
+                    screenW = w,
+                    horizonY = screenHorizonY,
+                    maxVerticalR = maxArcHeight * min(zoom, 8f),
+                    color = flight.color.copy(alpha = 0.30f),
+                    strokeWidth = 3f
                 )
 
-                // Прорисованный светящийся след дуги
-                val startAngle = if (leftToRight) 180f else 0f
-                val sweep = if (leftToRight) -180f * p else 180f * p
-                drawArc(
+                val cometPath = Path()
+                val segs = 40
+                var started = false
+                for (s in 0..segs) {
+                    val tp = p * (s.toFloat() / segs)
+                    val th = if (leftToRight) PI * (1.0 - tp) else PI * tp
+                    val px = cx + r * cos(th).toFloat()
+                    val py = screenHorizonY + ry * sin(th).toFloat()
+                    if (!started) {
+                        cometPath.moveTo(px, py)
+                        started = true
+                    } else {
+                        cometPath.lineTo(px, py)
+                    }
+                }
+                drawPath(
+                    path = cometPath,
                     color = flight.color,
-                    startAngle = startAngle,
-                    sweepAngle = sweep,
-                    useCenter = false,
-                    topLeft = Offset(cx - r, screenHorizonY - ry),
-                    size = Size(r * 2f, ry * 2f),
                     style = Stroke(width = 5f, cap = StrokeCap.Round)
                 )
 
-                // Координата кометы точно на нижней полуокружности
                 val theta = if (leftToRight) PI * (1.0 - p) else PI * p
                 val cometX = cx + r * cos(theta).toFloat()
                 val cometY = screenHorizonY + ry * sin(theta).toFloat()
-
                 drawCircle(
                     color = flight.color.copy(alpha = 0.35f),
                     radius = 22f,
@@ -652,7 +629,6 @@ fun CrossRefMapScreen(
             }
         }
 
-        // === Верхняя панель заголовка и фильтров ===
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -674,6 +650,7 @@ fun CrossRefMapScreen(
                     val subtitle = buildString {
                         if (status.isDemo) append("Демо: ")
                         append("${status.totalRefs} связей")
+                        if (zoom > 1.05f) append(" • ×${String.format(Locale.US, "%.1f", zoom)}")
                         if (cachedLayer != null && !status.isDemo) {
                             append(" • в кадре ${cachedLayer?.totalMatchingCount ?: 0}")
                         }
@@ -687,10 +664,7 @@ fun CrossRefMapScreen(
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (zoom > 1.08f) {
-                        IconButton(
-                            onClick = { resetView() },
-                            modifier = Modifier.size(34.dp)
-                        ) {
+                        IconButton(onClick = { resetView() }, modifier = Modifier.size(34.dp)) {
                             Icon(
                                 imageVector = Icons.Rounded.ZoomOutMap,
                                 contentDescription = "Сбросить масштаб",
@@ -715,7 +689,6 @@ fun CrossRefMapScreen(
 
             Spacer(Modifier.height(6.dp))
 
-            // Быстрые фильтры: ВЗ ↔ НЗ, ВЗ ↔ ВЗ, НЗ ↔ НЗ, выбор книги
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -757,7 +730,6 @@ fun CrossRefMapScreen(
                 )
             }
 
-            // Раскрывающийся ползунок порога плотности связей
             AnimatedVisibility(visible = showThresholdSlider) {
                 Surface(
                     color = Color(0xCC0F1626),
@@ -797,17 +769,13 @@ fun CrossRefMapScreen(
             }
         }
 
-        // Индикатор фоновой загрузки / перестроения Bitmap
         if (isLoading || (isRenderingLayer && cachedLayer == null)) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
-            ) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = Color(0xFF6CD3FF))
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        text = "Построение карты связей…",
+                        text = "Построение векторной карты…",
                         color = Color(0xFFB7C7E8),
                         fontSize = 13.sp
                     )
@@ -815,7 +783,6 @@ fun CrossRefMapScreen(
             }
         }
 
-        // Подсказка внизу, пока узел не выбран
         AnimatedVisibility(
             visible = selectedNode == null && activeFlight == null && cachedLayer != null,
             enter = fadeIn(),
@@ -824,10 +791,7 @@ fun CrossRefMapScreen(
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 14.dp, start = 16.dp, end = 16.dp)
         ) {
-            Surface(
-                color = Color(0xB30E1525),
-                shape = RoundedCornerShape(14.dp)
-            ) {
+            Surface(color = Color(0xB30E1525), shape = RoundedCornerShape(14.dp)) {
                 Row(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -840,7 +804,7 @@ fun CrossRefMapScreen(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Нажмите на область шкалы • Щипок — масштаб • Двойной тап — зум",
+                        text = "Нажмите на шкалу • Щипок — векторный зум до 25× • Двойной тап",
                         color = Color(0xFFC2D2F2),
                         fontSize = 11.sp
                     )
@@ -848,7 +812,6 @@ fun CrossRefMapScreen(
             }
         }
 
-        // === Выноска-карточка выбранного стиха со списком связей ===
         val node = selectedNode
         AnimatedVisibility(
             visible = node != null && activeFlight == null,
@@ -1015,7 +978,6 @@ fun CrossRefMapScreen(
         }
     }
 
-    // === Выбор книги для фильтра карты связей ===
     if (showBookPicker) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
         ModalBottomSheet(
@@ -1095,111 +1057,269 @@ fun CrossRefMapScreen(
     }
 }
 
-private fun buildCachedArcLayer(
+private fun DrawScope.drawLiveVectorPreview(
+    data: ArcGraphData,
+    w: Float,
+    h: Float,
+    screenHorizonY: Float,
+    maxArcHeight: Float,
+    filterMode: ArcFilterMode,
+    bookFilter: Int?,
+    threshold: Float,
+    dimFactor: Float,
+    toScreenX: (Float) -> Float
+) {
+    val n = data.fromKeys.size
+    val minWeight = computeMinWeight(data.maxWeight, threshold)
+    val maxLiveArcs = if (data.isDemo) n else 1_600
+    var drawn = 0
+
+    val binCount = 180
+    val bins = FloatArray(binCount)
+    for (i in 0 until n) {
+        val weight = data.weights[i]
+        if (weight < minWeight) break
+        val fk = data.fromKeys[i]
+        val tk = data.toKeys[i]
+        if (!matchesArcFilter(fk, tk, filterMode, bookFilter)) continue
+        val nx1 = resolveNormX(data, fk)
+        val nx2 = resolveNormX(data, tk)
+        val sx1 = toScreenX(nx1)
+        val sx2 = toScreenX(nx2)
+        if (sx1 in -20f..(w + 20f)) {
+            val b = ((sx1 / w) * (binCount - 1)).roundToInt().coerceIn(0, binCount - 1)
+            bins[b] += 1f
+        }
+        if (sx2 in -20f..(w + 20f)) {
+            val b = ((sx2 / w) * (binCount - 1)).roundToInt().coerceIn(0, binCount - 1)
+            bins[b] += 1f
+        }
+        if (drawn < maxLiveArcs && max(sx1, sx2) >= -20f && min(sx1, sx2) <= w + 20f) {
+            val radius = abs(sx2 - sx1) * 0.5f
+            if (radius >= 1.2f) {
+                val c = arcSpectrumColor(abs(nx2 - nx1))
+                val alpha = (if (data.isDemo) 0.72f else 0.24f) * dimFactor
+                drawCrispVectorArc(
+                    sx1 = sx1,
+                    sx2 = sx2,
+                    screenW = w,
+                    horizonY = screenHorizonY,
+                    maxVerticalR = maxArcHeight,
+                    color = c.copy(alpha = alpha),
+                    strokeWidth = if (data.isDemo) 2.5f else 1.25f
+                )
+                drawn++
+            }
+        }
+    }
+
+    var maxBin = 1f
+    for (v in bins) if (v > maxBin) maxBin = v
+    val histH = (h * 0.30f).coerceAtLeast(40f)
+    val barW = max(1.6f, w / binCount * 0.9f)
+    for (b in 0 until binCount) {
+        val raw = bins[b]
+        if (raw <= 0f) continue
+        val normH = sqrt(raw / maxBin)
+        val x = (b.toFloat() / (binCount - 1)) * w
+        val c = lerp(Color(0xFF7B6CFF), Color(0xFF66E6FF), normH * 0.78f)
+        drawLine(
+            color = c.copy(alpha = (0.42f + 0.45f * normH) * dimFactor),
+            start = Offset(x, screenHorizonY),
+            end = Offset(x, screenHorizonY - normH * histH),
+            strokeWidth = barW,
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+private fun DrawScope.drawCrispVectorArc(
+    sx1: Float,
+    sx2: Float,
+    screenW: Float,
+    horizonY: Float,
+    maxVerticalR: Float,
+    color: Color,
+    strokeWidth: Float
+) {
+    val left = min(sx1, sx2)
+    val right = max(sx1, sx2)
+    if (right < -20f || left > screenW + 20f) return
+    val r = (right - left) * 0.5f
+    if (r < 0.8f) return
+    val ry = min(r, maxVerticalR)
+
+    if (r <= screenW * 2.2f) {
+        drawArc(
+            color = color,
+            startAngle = 0f,
+            sweepAngle = 180f,
+            useCenter = false,
+            topLeft = Offset(left, horizonY - ry),
+            size = Size(r * 2f, ry * 2f),
+            style = Stroke(width = strokeWidth)
+        )
+    } else {
+        val cx = (left + right) * 0.5f
+        val xStart = max(left, -16f)
+        val xEnd = min(right, screenW + 16f)
+        val path = Path()
+        val steps = 32
+        for (s in 0..steps) {
+            val x = xStart + (xEnd - xStart) * (s.toFloat() / steps)
+            val dx = ((x - cx) / r).coerceIn(-1f, 1f)
+            val y = horizonY + ry * sqrt((1f - dx * dx).coerceAtLeast(0f))
+            if (s == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        drawPath(path = path, color = color, style = Stroke(width = strokeWidth))
+    }
+}
+
+private fun buildViewportVectorLayer(
     data: ArcGraphData,
     screenW: Int,
     screenH: Int,
+    zoom: Float,
+    panX: Float,
+    panY: Float,
     filterMode: ArcFilterMode,
     bookFilter: Int?,
     threshold: Float
-): CachedArcLayer {
-    // Ограничиваем разрешение offscreen Bitmap для экономного расхода памяти
-    val scaleFactor = min(1f, min(1440f / screenW.toFloat(), 1100f / screenH.toFloat()))
+): CachedViewportLayer {
+    val scaleFactor = min(1f, min(1920f / screenW.toFloat(), 2400f / screenH.toFloat()))
     val bmpW = (screenW * scaleFactor).roundToInt().coerceAtLeast(100)
     val bmpH = (screenH * scaleFactor).roundToInt().coerceAtLeast(100)
 
     val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bitmap)
 
-    val padX = bmpW * 0.03f
-    val usableW = (bmpW - 2f * padX).coerceAtLeast(1f)
-    val horizonY = bmpH * 0.50f
-    val maxArcHeight = (bmpH * 0.42f).coerceAtLeast(40f)
-    val maxHistHeight = (bmpH * 0.34f).coerceAtLeast(40f)
+    val w = screenW.toFloat()
+    val h = screenH.toFloat()
+    val padX = w * 0.03f
+    val usableW = (w - 2f * padX).coerceAtLeast(1f)
+    val horizonY = h * 0.50f
+    val maxArcHeight = (h * 0.42f).coerceAtLeast(80f) * min(zoom, 8f) * scaleFactor
+    val screenHorizonY = ((horizonY - h * 0.5f) * zoom + h * 0.5f + panY) * scaleFactor
+    val maxHistHeight = (h * 0.34f).coerceAtLeast(45f) * scaleFactor
+
+    fun toBmpX(normX: Float): Float {
+        val worldX = padX + normX * usableW
+        return ((worldX - w * 0.5f) * zoom + w * 0.5f + panX) * scaleFactor
+    }
 
     val minWeight = computeMinWeight(data.maxWeight, threshold)
     val n = data.fromKeys.size
-    val overviewCap = if (data.isDemo) n else 22_000
+    val drawCap = if (data.isDemo) n else 22_000
 
-    // 1. Собираем гистограмму плотности связей (над линией горизонта)
-    val binCount = 520
+    val binCount = (bmpW / 2.2f).roundToInt().coerceIn(220, 620)
     val bins = FloatArray(binCount)
+    val binIsNt = BooleanArray(binCount)
     var totalMatching = 0
+    var visibleCount = 0
+
+    val ntBoundaryNorm = data.bookStartX[51]
     for (i in 0 until n) {
-        val w = data.weights[i]
-        if (w < minWeight) break
+        val weight = data.weights[i]
+        if (weight < minWeight) break
         val fk = data.fromKeys[i]
         val tk = data.toKeys[i]
         if (!matchesArcFilter(fk, tk, filterMode, bookFilter)) continue
         totalMatching++
-        val x1 = resolveNormX(data, fk)
-        val x2 = resolveNormX(data, tk)
-        val b1 = (x1 * (binCount - 1)).roundToInt().coerceIn(0, binCount - 1)
-        val b2 = (x2 * (binCount - 1)).roundToInt().coerceIn(0, binCount - 1)
-        val inc = if (data.isDemo) 1f else 0.6f + 0.4f * sqrt(w.toFloat() / max(1, data.maxWeight))
-        bins[b1] += inc
-        bins[b2] += inc
+        val nx1 = resolveNormX(data, fk)
+        val nx2 = resolveNormX(data, tk)
+        val x1 = toBmpX(nx1)
+        val x2 = toBmpX(nx2)
+        if (max(x1, x2) < -20f || min(x1, x2) > bmpW + 20f) continue
+        visibleCount++
+        val inc = if (data.isDemo) 1f else 0.55f + 0.45f * sqrt(weight.toFloat() / max(1, data.maxWeight))
+        if (x1 in 0f..bmpW.toFloat()) {
+            val b1 = ((x1 / bmpW) * (binCount - 1)).roundToInt().coerceIn(0, binCount - 1)
+            bins[b1] += inc
+            if (nx1 >= ntBoundaryNorm) binIsNt[b1] = true
+        }
+        if (x2 in 0f..bmpW.toFloat()) {
+            val b2 = ((x2 / bmpW) * (binCount - 1)).roundToInt().coerceIn(0, binCount - 1)
+            bins[b2] += inc
+            if (nx2 >= ntBoundaryNorm) binIsNt[b2] = true
+        }
     }
 
-    // 2. Рисуем полукруглые радужные дуги (под линией горизонта)
     val baseAlpha = when {
-        data.isDemo -> 190
-        totalMatching < 800 -> 115
-        totalMatching < 4_000 -> 62
-        totalMatching < 12_000 -> 36
+        data.isDemo -> 200
+        visibleCount < 500 -> 130
+        visibleCount < 2_000 -> 78
+        visibleCount < 7_000 -> 46
+        visibleCount < 15_000 -> 30
         else -> 22
     }
     val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = if (data.isDemo) 2.6f * scaleFactor else 1.25f * scaleFactor
+        strokeWidth = when {
+            data.isDemo -> 2.8f * scaleFactor
+            zoom >= 5f -> 1.6f * scaleFactor
+            else -> 1.25f * scaleFactor
+        }
     }
     val rect = RectF()
+    val segPath = AndroidPath()
     var drawn = 0
-    var minOverviewWeight = Int.MAX_VALUE
     for (i in 0 until n) {
-        val w = data.weights[i]
-        if (w < minWeight) break
-        if (drawn >= overviewCap) break
+        val weight = data.weights[i]
+        if (weight < minWeight) break
+        if (drawn >= drawCap) break
         val fk = data.fromKeys[i]
         val tk = data.toKeys[i]
         if (!matchesArcFilter(fk, tk, filterMode, bookFilter)) continue
 
         val nx1 = resolveNormX(data, fk)
         val nx2 = resolveNormX(data, tk)
-        val px1 = padX + nx1 * usableW
-        val px2 = padX + nx2 * usableW
+        val px1 = toBmpX(nx1)
+        val px2 = toBmpX(nx2)
         val left = min(px1, px2)
         val right = max(px1, px2)
+        if (right < -20f || left > bmpW + 20f) continue
         val r = (right - left) * 0.5f
         if (r < 0.8f) continue
         val ry = min(r, maxArcHeight)
 
         val c = arcSpectrumColor(abs(nx2 - nx1))
-        val weightBoost = (0.6f + 0.8f * sqrt(w.toFloat() / max(1, data.maxWeight)))
-        val alpha = (baseAlpha * weightBoost).roundToInt().coerceIn(14, 235)
+        val boost = 0.6f + 0.8f * sqrt(weight.toFloat() / max(1, data.maxWeight))
+        val alpha = (baseAlpha * boost).roundToInt().coerceIn(14, 240)
         arcPaint.color = android.graphics.Color.argb(
             alpha,
             (c.red * 255f).roundToInt(),
             (c.green * 255f).roundToInt(),
             (c.blue * 255f).roundToInt()
         )
-        rect.set(left, horizonY - ry, right, horizonY + ry)
-        canvas.drawArc(rect, 0f, 180f, false, arcPaint)
-        minOverviewWeight = min(minOverviewWeight, w)
+
+        if (r <= bmpW * 2.2f) {
+            rect.set(left, screenHorizonY - ry, right, screenHorizonY + ry)
+            canvas.drawArc(rect, 0f, 180f, false, arcPaint)
+        } else {
+            val cx = (left + right) * 0.5f
+            val xStart = max(left, -16f)
+            val xEnd = min(right, bmpW + 16f)
+            segPath.reset()
+            val steps = 36
+            for (s in 0..steps) {
+                val x = xStart + (xEnd - xStart) * (s.toFloat() / steps)
+                val dx = ((x - cx) / r).coerceIn(-1f, 1f)
+                val y = screenHorizonY + ry * sqrt((1f - dx * dx).coerceAtLeast(0f))
+                if (s == 0) segPath.moveTo(x, y) else segPath.lineTo(x, y)
+            }
+            canvas.drawPath(segPath, arcPaint)
+        }
         drawn++
     }
 
-    // 3. Рисуем светящуюся гистограмму пиков плотности над линией
     var maxBin = 1f
-    for (v in bins) {
-        if (v > maxBin) maxBin = v
-    }
+    for (v in bins) if (v > maxBin) maxBin = v
     val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = max(1.2f, usableW / binCount * 1.15f)
+        strokeWidth = max(1.3f, bmpW.toFloat() / binCount * 1.1f)
         strokeCap = Paint.Cap.ROUND
     }
     val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = max(3.2f, usableW / binCount * 2.3f)
+        strokeWidth = max(3.2f, bmpW.toFloat() / binCount * 2.2f)
         strokeCap = Paint.Cap.ROUND
     }
     for (b in 0 until binCount) {
@@ -1207,25 +1327,27 @@ private fun buildCachedArcLayer(
         if (raw <= 0f) continue
         val normH = sqrt(raw / maxBin)
         val hPx = normH * maxHistHeight
-        val x = padX + (b.toFloat() / (binCount - 1)) * usableW
-        val isNT = (b.toFloat() / binCount) >= data.bookStartX[51]
-
-        val coreColor = if (isNT) {
+        val x = (b.toFloat() / (binCount - 1)) * bmpW
+        val coreColor = if (binIsNt[b]) {
             lerp(Color(0xFF42C5FF), Color(0xFFFFD8A8), normH * 0.7f)
         } else {
             lerp(Color(0xFF7B6CFF), Color(0xFF66E6FF), normH * 0.75f)
         }
         glowPaint.color = coreColor.copy(alpha = 0.24f * normH + 0.08f).toArgb()
-        barPaint.color = coreColor.copy(alpha = 0.55f + 0.42f * normH).toArgb()
-        canvas.drawLine(x, horizonY, x, horizonY - hPx, glowPaint)
-        canvas.drawLine(x, horizonY, x, horizonY - hPx, barPaint)
+        barPaint.color = coreColor.copy(alpha = 0.58f + 0.40f * normH).toArgb()
+        canvas.drawLine(x, screenHorizonY, x, screenHorizonY - hPx, glowPaint)
+        canvas.drawLine(x, screenHorizonY, x, screenHorizonY - hPx, barPaint)
     }
 
-    return CachedArcLayer(
+    return CachedViewportLayer(
         bitmap = bitmap.asImageBitmap(),
-        overviewDrawnCount = drawn,
-        totalMatchingCount = totalMatching,
-        minOverviewWeight = if (minOverviewWeight == Int.MAX_VALUE) 0 else minOverviewWeight
+        zoom = zoom,
+        panX = panX,
+        panY = panY,
+        filterMode = filterMode,
+        bookFilter = bookFilter,
+        threshold = threshold,
+        totalMatchingCount = totalMatching
     )
 }
 
@@ -1271,7 +1393,6 @@ private fun findNearestActiveVerse(
 
 private fun computeMinWeight(maxWeight: Int, threshold: Float): Int {
     if (threshold <= 0.02f || maxWeight <= 2) return 1
-    // Плавно от 1 до ~35% от максимального веса (больше деталей при низком пороге)
     val scaled = (threshold * threshold * maxWeight * 0.35f).roundToInt()
     return scaled.coerceAtLeast(1)
 }
@@ -1305,7 +1426,6 @@ private fun resolveNormX(data: ArcGraphData, verseKey: Int): Float {
     return start + (end - start) * frac
 }
 
-/** Плавный спектр от розово-фиолетовых коротких дуг к бирюзово-голубым длинным мостам. */
 private fun arcSpectrumColor(normalizedDistance: Float): Color {
     val d = normalizedDistance.coerceIn(0f, 1f)
     return when {
