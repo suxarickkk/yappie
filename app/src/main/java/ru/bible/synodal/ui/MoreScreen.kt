@@ -136,7 +136,7 @@ fun MoreScreen(
                                 iconColor = palette.textSecondary,
                                 selectedContainerColor = palette.refBadgeBg,
                                 selectedLabelColor = palette.accent,
-                                selectedIconColor = palette.accent
+                                selectedLeadingIconColor = palette.accent
                             ),
                             border = null
                         )
