@@ -4,8 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint
-import android.graphics.Path as AndroidPath
-import android.graphics.RectF
 import android.graphics.Typeface
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -86,6 +84,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -94,7 +93,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.bible.synodal.data.ArcGraphData
@@ -105,6 +106,7 @@ import java.util.Locale
 import java.util.Random
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -141,10 +143,6 @@ private data class SelectedNodeInfo(
     val isLoading: Boolean
 )
 
-/**
- * Предрасчитанные плоские массивы координат и цветов:
- * убирает все HashMap-запросы и аллокации при зуме и скролле.
- */
 private class PreparedArcCoords(
     val count: Int,
     val fromKeys: IntArray,
@@ -157,6 +155,7 @@ private class PreparedArcCoords(
     val minX: FloatArray,
     val maxX: FloatArray,
     val rgb: IntArray,
+    val bucket: ByteArray,
     val boost: FloatArray,
     val bookStartX: FloatArray,
     val bookEndX: FloatArray,
@@ -164,11 +163,10 @@ private class PreparedArcCoords(
     val isDemo: Boolean
 )
 
-/** Компактный предфильтрованный набор для плавных 60 FPS во время жеста. */
 private class GestureSubset(
     val indices: IntArray,
     val overviewBins: FloatArray,
-    val binIsNt: BooleanArray,
+    val overviewBinColors: IntArray,
     val totalMatching: Int,
     val minWeight: Int
 )
@@ -183,6 +181,96 @@ private data class CachedViewportLayer(
     val threshold: Float
 )
 
+/**
+ * Пакетный буфер линий по 16 оттенкам радуги:
+ * заменяет сотни/тысячи медленных drawPath на ~16 быстрых вызовов drawLines.
+ */
+private class LineBucketBatch(floatsPerBucket: Int) {
+    val buffers: Array<FloatArray> = Array(BUCKET_COUNT) { FloatArray(floatsPerBucket) }
+    val counts: IntArray = IntArray(BUCKET_COUNT)
+
+    fun reset() {
+        counts.fill(0)
+    }
+
+    fun emitArc(
+        bucketIdx: Int,
+        left: Float,
+        right: Float,
+        horizonY: Float,
+        ry: Float,
+        screenW: Float,
+        screenH: Float,
+        segs: Int,
+        canvas: AndroidCanvas,
+        paint: Paint,
+        bucketColor: Int
+    ) {
+        if (right < -16f || left > screenW + 16f) return
+        val r = (right - left) * 0.5f
+        if (r < 0.8f || horizonY > screenH + 20f || horizonY + ry < -20f) return
+
+        val cx = (left + right) * 0.5f
+        val xs = max(left, -16f)
+        val xe = min(right, screenW + 16f)
+        val invR = 1f / r
+        val dxl = ((xs - cx) * invR).coerceIn(-1f, 1f)
+        val dxr = ((xe - cx) * invR).coerceIn(-1f, 1f)
+
+        // Вертикальное отсечение: даже самая высокая точка видимого куска ниже экрана
+        val maxAbsDx = max(abs(dxl), abs(dxr))
+        val minY = horizonY + ry * sqrt((1f - maxAbsDx * maxAbsDx).coerceAtLeast(0f))
+        if (minY > screenH + 20f) return
+
+        var count = counts[bucketIdx]
+        val needed = segs * 4
+        val buf = buffers[bucketIdx]
+        if (count + needed > buf.size) {
+            paint.color = bucketColor
+            canvas.drawLines(buf, 0, count, paint)
+            count = 0
+        }
+
+        val thS = acos(dxl)
+        val thE = acos(dxr)
+        val step = (thE - thS) / segs
+        val cosD = cos(step)
+        val sinD = sin(step)
+        var c = cos(thS)
+        var s = sin(thS)
+        var px = cx + r * c
+        var py = horizonY + ry * s
+
+        for (k in 0 until segs) {
+            val nc = c * cosD - s * sinD
+            val ns = s * cosD + c * sinD
+            c = nc
+            s = ns
+            val nx = cx + r * c
+            val ny = horizonY + ry * s
+            buf[count] = px
+            buf[count + 1] = py
+            buf[count + 2] = nx
+            buf[count + 3] = ny
+            count += 4
+            px = nx
+            py = ny
+        }
+        counts[bucketIdx] = count
+    }
+
+    fun flushAll(canvas: AndroidCanvas, paint: Paint, colors: IntArray) {
+        for (b in 0 until BUCKET_COUNT) {
+            val cnt = counts[b]
+            if (cnt > 0) {
+                paint.color = colors[b]
+                canvas.drawLines(buffers[b], 0, cnt, paint)
+                counts[b] = 0
+            }
+        }
+    }
+}
+
 private val MAJOR_BOOK_LABELS = setOf(
     1, 2, 5, 9, 13, 21, 22, 23, 28, 29, 33, 34, 46,
     51, 52, 53, 54, 55, 63, 64, 66, 76, 77
@@ -190,8 +278,13 @@ private val MAJOR_BOOK_LABELS = setOf(
 
 private const val MAX_ZOOM = 25f
 private const val OVERVIEW_BINS = 420
-private const val GESTURE_INDEX_CAP = 4_500
-private const val LIVE_DRAW_ARC_CAP = 650
+private const val GESTURE_INDEX_CAP = 3_600
+private const val BUCKET_COUNT = 16
+
+private val BUCKET_BASE_RGB: IntArray = IntArray(BUCKET_COUNT) { idx ->
+    val d = (idx + 0.5f) / BUCKET_COUNT
+    arcSpectrumColor(d).toArgb() and 0x00FFFFFF
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -204,6 +297,7 @@ fun CrossRefMapScreen(
     val isLoading by viewModel.isArcLoading.collectAsStateWithLifecycle()
     val status by viewModel.crossRefStatus.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    val densityPx = LocalDensity.current.density
 
     LaunchedEffect(Unit) {
         viewModel.ensureArcDataLoaded()
@@ -221,7 +315,35 @@ fun CrossRefMapScreen(
         }
     }
 
-    val reusableComposePath = remember { Path() }
+    // Переиспользуемые объекты без аллокаций на каждый кадр
+    val reusablePath = remember { Path() }
+    val liveBatch = remember { LineBucketBatch(floatsPerBucket = 4_096) }
+    val liveBucketColors = remember { IntArray(BUCKET_COUNT) }
+    val liveArcPaint = remember {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+    }
+    val liveRayPaint = remember {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+    }
+    val labelPaint = remember(densityPx) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = (10f * densityPx).coerceIn(22f, 34f)
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+        }
+    }
+    val tickPaint = remember {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.argb(100, 145, 180, 225)
+            strokeWidth = 1.3f
+        }
+    }
 
     var filterMode by remember { mutableStateOf(ArcFilterMode.ALL) }
     var selectedBookId by remember { mutableStateOf<Int?>(null) }
@@ -242,7 +364,6 @@ fun CrossRefMapScreen(
     var activeFlight by remember { mutableStateOf<ArcFlight?>(null) }
     val flightProgress = remember { Animatable(0f) }
 
-    // 1. Один раз готовим плоские массивы для сверхбыстрого доступа без HashMap
     LaunchedEffect(arcData) {
         val data = arcData ?: return@LaunchedEffect
         prepared = withContext(Dispatchers.Default) {
@@ -250,7 +371,6 @@ fun CrossRefMapScreen(
         }
     }
 
-    // 2. Один раз при смене фильтра/порога готовим быстрый поднабор для жестов
     LaunchedEffect(prepared, filterMode, selectedBookId, densityThreshold) {
         val p = prepared ?: return@LaunchedEffect
         gestureSubset = withContext(Dispatchers.Default) {
@@ -258,15 +378,16 @@ fun CrossRefMapScreen(
         }
     }
 
-    // 3. Когда палец отпущен (пауза 180 мс), пересчитываем чёткий векторный слой 1:1 к экрану
+    // Пересборка векторного слоя 1:1 с мгновенной кооперативной отменой устаревших задач
     LaunchedEffect(prepared, gestureSubset, filterMode, selectedBookId, densityThreshold, canvasSize, zoom, panX, panY) {
         val p = prepared ?: return@LaunchedEffect
         val subset = gestureSubset ?: return@LaunchedEffect
         if (canvasSize.width < 50 || canvasSize.height < 50) return@LaunchedEffect
         if (cachedLayer != null) {
-            delay(180L)
+            delay(220L)
         }
         val built = withContext(Dispatchers.Default) {
+            val ctx = currentCoroutineContext()
             buildViewportVectorLayer(
                 prepared = p,
                 minWeight = subset.minWeight,
@@ -277,10 +398,13 @@ fun CrossRefMapScreen(
                 panY = panY,
                 filterMode = filterMode,
                 bookFilter = selectedBookId,
-                threshold = densityThreshold
+                threshold = densityThreshold,
+                isCancelled = { !ctx.isActive }
             )
         }
-        cachedLayer = built
+        if (built != null) {
+            cachedLayer = built
+        }
     }
 
     LaunchedEffect(activeFlight) {
@@ -438,6 +562,8 @@ fun CrossRefMapScreen(
             val usableW = (w - 2f * padX).coerceAtLeast(1f)
             val horizonY = h * 0.50f
             val maxArcHeight = (h * 0.42f).coerceAtLeast(80f)
+            val verticalFactor = min(zoom, 4.5f)
+            val maxV = maxArcHeight * verticalFactor
 
             fun toScreenX(normX: Float): Float {
                 val worldX = padX + normX * usableW
@@ -478,6 +604,7 @@ fun CrossRefMapScreen(
             val p = prepared
             val subset = gestureSubset
             val layer = cachedLayer
+            val native = drawContext.canvas.nativeCanvas
 
             val layerExactMatch = layer != null &&
                 layer.filterMode == filterMode &&
@@ -495,27 +622,34 @@ fun CrossRefMapScreen(
                     alpha = if (isDimmed) 0.22f else 1f
                 )
             } else if (p != null && subset != null) {
-                drawFastLiveVectorPreview(
+                drawBatchedLiveVectorPreview(
+                    canvas = native,
                     p = p,
                     subset = subset,
+                    batch = liveBatch,
+                    bucketColors = liveBucketColors,
+                    arcPaint = liveArcPaint,
+                    rayPaint = liveRayPaint,
                     w = w,
                     h = h,
+                    zoom = zoom,
                     screenHorizonY = screenHorizonY,
-                    maxArcHeight = maxArcHeight * min(zoom, 8f),
+                    maxV = maxV,
                     dimFactor = if (isDimmed) 0.22f else 1f,
-                    reusablePath = reusableComposePath,
                     toScreenX = ::toScreenX
                 )
             }
 
-            drawLine(
-                color = Color(0xFF7EC8FF).copy(alpha = if (isDimmed) 0.35f else 0.78f),
-                start = Offset(toScreenX(0f).coerceAtLeast(0f), screenHorizonY),
-                end = Offset(toScreenX(1f).coerceAtMost(w), screenHorizonY),
-                strokeWidth = 1.6f
-            )
+            if (screenHorizonY in -20f..(h + 20f)) {
+                drawLine(
+                    color = Color(0xFF7EC8FF).copy(alpha = if (isDimmed) 0.35f else 0.78f),
+                    start = Offset(toScreenX(0f).coerceAtLeast(0f), screenHorizonY),
+                    end = Offset(toScreenX(1f).coerceAtMost(w), screenHorizonY),
+                    strokeWidth = 1.6f
+                )
+            }
 
-            if (p != null) {
+            if (p != null && screenHorizonY in -40f..(h + 40f)) {
                 val ntX = toScreenX(p.bookStartX[51])
                 if (ntX in -10f..(w + 10f)) {
                     drawLine(
@@ -526,18 +660,8 @@ fun CrossRefMapScreen(
                     )
                 }
 
-                val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = AndroidColor.argb(if (isDimmed) 105 else 215, 200, 219, 245)
-                    textSize = (10f * density).coerceIn(22f, 34f)
-                    textAlign = Paint.Align.CENTER
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
-                }
-                val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = AndroidColor.argb(100, 145, 180, 225)
-                    strokeWidth = 1.3f
-                }
+                labelPaint.color = AndroidColor.argb(if (isDimmed) 105 else 215, 200, 219, 245)
                 var lastLabelRight = -999f
-                val native = drawContext.canvas.nativeCanvas
                 for (b in 1..77) {
                     val bStart = toScreenX(p.bookStartX[b])
                     val bEnd = toScreenX(p.bookEndX[b])
@@ -564,7 +688,6 @@ fun CrossRefMapScreen(
             val node = selectedNode
             if (node != null && p != null) {
                 var drawn = 0
-                val maxV = maxArcHeight * min(zoom, 8f)
                 for (i in 0 until p.count) {
                     val fk = p.fromKeys[i]
                     val tk = p.toKeys[i]
@@ -574,10 +697,10 @@ fun CrossRefMapScreen(
                     val rgb = p.rgb[i]
                     val glowCol = Color((64 shl 24) or (rgb and 0x00FFFFFF))
                     val mainCol = Color((245 shl 24) or (rgb and 0x00FFFFFF))
-                    drawCrispVectorArc(sx1, sx2, w, screenHorizonY, maxV, glowCol, 7f, reusableComposePath)
-                    drawCrispVectorArc(sx1, sx2, w, screenHorizonY, maxV, mainCol, 2.4f, reusableComposePath)
+                    drawHighlightArc(sx1, sx2, w, h, screenHorizonY, maxV, glowCol, 7f, reusablePath)
+                    drawHighlightArc(sx1, sx2, w, h, screenHorizonY, maxV, mainCol, 2.4f, reusablePath)
                     val endX = if (fk == node.verseKey) sx2 else sx1
-                    if (endX in -20f..(w + 20f)) {
+                    if (endX in -20f..(w + 20f) && screenHorizonY in -20f..(h + 20f)) {
                         drawCircle(color = mainCol, radius = 4.5f, center = Offset(endX, screenHorizonY))
                     }
                     drawn++
@@ -585,16 +708,18 @@ fun CrossRefMapScreen(
                 }
 
                 val nodeX = toScreenX(node.normX)
-                drawCircle(
-                    color = Color.White.copy(alpha = 0.24f),
-                    radius = 16f,
-                    center = Offset(nodeX, screenHorizonY)
-                )
-                drawCircle(
-                    color = Color(0xFFFFF0A8),
-                    radius = 6f,
-                    center = Offset(nodeX, screenHorizonY)
-                )
+                if (screenHorizonY in -30f..(h + 30f)) {
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.24f),
+                        radius = 16f,
+                        center = Offset(nodeX, screenHorizonY)
+                    )
+                    drawCircle(
+                        color = Color(0xFFFFF0A8),
+                        radius = 6f,
+                        center = Offset(nodeX, screenHorizonY)
+                    )
+                }
             }
 
             val flight = activeFlight
@@ -606,26 +731,25 @@ fun CrossRefMapScreen(
                 val rightX = max(sxStart, sxEnd)
                 val cx = (leftX + rightX) * 0.5f
                 val r = ((rightX - leftX) * 0.5f).coerceAtLeast(18f)
-                val maxV = maxArcHeight * min(zoom, 8f)
                 val ry = min(r, maxV)
                 val leftToRight = sxStart <= sxEnd
 
-                drawCrispVectorArc(
-                    sxStart, sxEnd, w, screenHorizonY, maxV,
-                    flight.color.copy(alpha = 0.30f), 3f, reusableComposePath
+                drawHighlightArc(
+                    sxStart, sxEnd, w, h, screenHorizonY, maxV,
+                    flight.color.copy(alpha = 0.30f), 3f, reusablePath
                 )
 
-                reusableComposePath.reset()
-                val segs = 32
+                reusablePath.reset()
+                val segs = 28
                 for (s in 0..segs) {
                     val tp = prog * (s.toFloat() / segs)
                     val th = if (leftToRight) PI * (1.0 - tp) else PI * tp
                     val px = cx + r * cos(th).toFloat()
                     val py = screenHorizonY + ry * sin(th).toFloat()
-                    if (s == 0) reusableComposePath.moveTo(px, py) else reusableComposePath.lineTo(px, py)
+                    if (s == 0) reusablePath.moveTo(px, py) else reusablePath.lineTo(px, py)
                 }
                 drawPath(
-                    path = reusableComposePath,
+                    path = reusablePath,
                     color = flight.color,
                     style = Stroke(width = 5f, cap = StrokeCap.Round)
                 )
@@ -1094,6 +1218,7 @@ private fun prepareArcCoords(data: ArcGraphData): PreparedArcCoords {
     val minX = FloatArray(n)
     val maxX = FloatArray(n)
     val rgb = IntArray(n)
+    val bucket = ByteArray(n)
     val boost = FloatArray(n)
     val invMaxW = 1f / max(1, data.maxWeight).toFloat()
 
@@ -1108,7 +1233,9 @@ private fun prepareArcCoords(data: ArcGraphData): PreparedArcCoords {
         x2[i] = nx2
         minX[i] = if (nx1 < nx2) nx1 else nx2
         maxX[i] = if (nx1 > nx2) nx1 else nx2
-        rgb[i] = arcSpectrumColor(abs(nx2 - nx1)).toArgb() and 0x00FFFFFF
+        val span = abs(nx2 - nx1).coerceIn(0f, 1f)
+        rgb[i] = arcSpectrumColor(span).toArgb() and 0x00FFFFFF
+        bucket[i] = (span * (BUCKET_COUNT - 1)).toInt().coerceIn(0, BUCKET_COUNT - 1).toByte()
         boost[i] = 0.6f + 0.8f * sqrt(data.weights[i].toFloat() * invMaxW)
     }
 
@@ -1124,6 +1251,7 @@ private fun prepareArcCoords(data: ArcGraphData): PreparedArcCoords {
         minX = minX,
         maxX = maxX,
         rgb = rgb,
+        bucket = bucket,
         boost = boost,
         bookStartX = data.bookStartX,
         bookEndX = data.bookEndX,
@@ -1167,72 +1295,95 @@ private fun buildGestureSubset(
     var maxBin = 1f
     for (v in bins) if (v > maxBin) maxBin = v
     val invMax = 1f / maxBin
+    val binColors = IntArray(OVERVIEW_BINS)
     for (b in bins.indices) {
-        bins[b] = sqrt(bins[b] * invMax)
+        val nh = sqrt(bins[b] * invMax)
+        bins[b] = nh
+        val col = if (binIsNt[b]) {
+            lerp(Color(0xFF42C5FF), Color(0xFFFFD8A8), nh * 0.7f)
+        } else {
+            lerp(Color(0xFF7B6CFF), Color(0xFF66E6FF), nh * 0.75f)
+        }
+        binColors[b] = col.toArgb() and 0x00FFFFFF
     }
 
     val indices = if (subsetCount == tempIdx.size) tempIdx else tempIdx.copyOf(subsetCount)
-    return GestureSubset(indices, bins, binIsNt, totalMatching, minW)
+    return GestureSubset(indices, bins, binColors, totalMatching, minW)
 }
 
-/** Сверхбыстрая векторная отрисовка во время жеста: 0 HashMap, 0 аллокаций Path. */
-private fun DrawScope.drawFastLiveVectorPreview(
+/** Пакетный рендер жестов: всего ~16 вызовов drawLines вместо сотен drawPath. */
+private fun drawBatchedLiveVectorPreview(
+    canvas: AndroidCanvas,
     p: PreparedArcCoords,
     subset: GestureSubset,
+    batch: LineBucketBatch,
+    bucketColors: IntArray,
+    arcPaint: Paint,
+    rayPaint: Paint,
     w: Float,
     h: Float,
+    zoom: Float,
     screenHorizonY: Float,
-    maxArcHeight: Float,
+    maxV: Float,
     dimFactor: Float,
-    reusablePath: Path,
     toScreenX: (Float) -> Float
 ) {
+    batch.reset()
+    val alphaInt = ((if (p.isDemo) 185f else if (zoom >= 10f) 96f else 68f) * dimFactor)
+        .roundToInt().coerceIn(18, 235)
+    for (b in 0 until BUCKET_COUNT) {
+        bucketColors[b] = (alphaInt shl 24) or BUCKET_BASE_RGB[b]
+    }
+    arcPaint.strokeWidth = if (p.isDemo) 2.4f else 1.25f
+
+    val liveCap = when {
+        p.isDemo -> subset.indices.size
+        zoom >= 10f -> 260
+        zoom >= 4f -> 380
+        else -> 520
+    }
+    val segCap = if (zoom >= 10f) 10 else 12
     val indices = subset.indices
-    val baseAlpha = (if (p.isDemo) 0.72f else 0.25f) * dimFactor
-    val strokeW = if (p.isDemo) 2.5f else 1.25f
     var drawn = 0
 
     for (k in indices.indices) {
         val i = indices[k]
-        val sx1 = toScreenX(p.minX[i])
-        val sx2 = toScreenX(p.maxX[i])
-        if (sx2 < -20f || sx1 > w + 20f) continue
-        if (sx2 - sx1 < 2.2f) continue
-        val alphaInt = (baseAlpha * p.boost[i] * 255f).roundToInt().coerceIn(18, 235)
-        val col = Color((alphaInt shl 24) or (p.rgb[i] and 0x00FFFFFF))
-        drawCrispVectorArc(sx1, sx2, w, screenHorizonY, maxArcHeight, col, strokeW, reusablePath)
+        val left = toScreenX(p.minX[i])
+        val right = toScreenX(p.maxX[i])
+        if (right < -16f || left > w + 16f || right - left < 2f) continue
+        val r = (right - left) * 0.5f
+        val ry = min(r, maxV)
+        val spanVisible = (min(right, w) - max(left, 0f)).coerceAtLeast(10f)
+        val segs = (spanVisible / 85f).roundToInt().coerceIn(5, segCap)
+        val bIdx = p.bucket[i].toInt()
+        batch.emitArc(bIdx, left, right, screenHorizonY, ry, w, h, segs, canvas, arcPaint, bucketColors[bIdx])
         drawn++
-        if (drawn >= LIVE_DRAW_ARC_CAP) break
+        if (drawn >= liveCap) break
     }
+    batch.flushAll(canvas, arcPaint, bucketColors)
 
-    val histH = (h * 0.32f).coerceAtLeast(40f)
-    val barW = max(1.5f, w / OVERVIEW_BINS * 1.15f)
-    val bins = subset.overviewBins
-    val ntFlags = subset.binIsNt
-    for (b in bins.indices) {
-        val normH = bins[b]
-        if (normH <= 0.01f) continue
-        val x = toScreenX(b.toFloat() / (OVERVIEW_BINS - 1))
-        if (x < -4f || x > w + 4f) continue
-        val c = if (ntFlags[b]) {
-            lerp(Color(0xFF42C5FF), Color(0xFFFFD8A8), normH * 0.7f)
-        } else {
-            lerp(Color(0xFF7B6CFF), Color(0xFF66E6FF), normH * 0.75f)
+    if (screenHorizonY > -20f && screenHorizonY < h + 260f) {
+        val histH = (h * 0.32f).coerceAtLeast(40f)
+        rayPaint.strokeWidth = max(1.5f, w / OVERVIEW_BINS * 1.15f)
+        val bins = subset.overviewBins
+        val colors = subset.overviewBinColors
+        for (b in bins.indices) {
+            val normH = bins[b]
+            if (normH <= 0.01f) continue
+            val x = toScreenX(b.toFloat() / (OVERVIEW_BINS - 1))
+            if (x < -4f || x > w + 4f) continue
+            val rAlpha = ((0.42f + 0.45f * normH) * dimFactor * 255f).roundToInt().coerceIn(12, 235)
+            rayPaint.color = (rAlpha shl 24) or colors[b]
+            canvas.drawLine(x, screenHorizonY, x, screenHorizonY - normH * histH, rayPaint)
         }
-        drawLine(
-            color = c.copy(alpha = (0.42f + 0.45f * normH) * dimFactor),
-            start = Offset(x, screenHorizonY),
-            end = Offset(x, screenHorizonY - normH * histH),
-            strokeWidth = barW,
-            cap = StrokeCap.Round
-        )
     }
 }
 
-private fun DrawScope.drawCrispVectorArc(
+private fun DrawScope.drawHighlightArc(
     sx1: Float,
     sx2: Float,
     screenW: Float,
+    screenH: Float,
     horizonY: Float,
     maxVerticalR: Float,
     color: Color,
@@ -1243,10 +1394,11 @@ private fun DrawScope.drawCrispVectorArc(
     val right = max(sx1, sx2)
     if (right < -20f || left > screenW + 20f) return
     val r = (right - left) * 0.5f
-    if (r < 0.8f) return
+    if (r < 0.8f || horizonY > screenH + 20f) return
     val ry = min(r, maxVerticalR)
+    if (horizonY + ry < -20f) return
 
-    if (r <= screenW * 2.2f) {
+    if (r <= screenW * 2.0f) {
         drawArc(
             color = color,
             startAngle = 0f,
@@ -1258,22 +1410,26 @@ private fun DrawScope.drawCrispVectorArc(
         )
     } else {
         val cx = (left + right) * 0.5f
-        val xStart = max(left, -16f)
-        val xEnd = min(right, screenW + 16f)
+        val xs = max(left, -16f)
+        val xe = min(right, screenW + 16f)
+        val thS = acos(((xs - cx) / r).coerceIn(-1f, 1f))
+        val thE = acos(((xe - cx) / r).coerceIn(-1f, 1f))
         reusablePath.reset()
-        val steps = 20
-        val invSteps = 1f / steps
+        val steps = 18
         for (s in 0..steps) {
-            val x = xStart + (xEnd - xStart) * (s * invSteps)
-            val dx = ((x - cx) / r).coerceIn(-1f, 1f)
-            val y = horizonY + ry * sqrt((1f - dx * dx).coerceAtLeast(0f))
+            val th = thS + (thE - thS) * (s.toFloat() / steps)
+            val x = cx + r * cos(th)
+            val y = horizonY + ry * sin(th)
             if (s == 0) reusablePath.moveTo(x, y) else reusablePath.lineTo(x, y)
         }
         drawPath(path = reusablePath, color = color, style = Stroke(width = strokeWidth))
     }
 }
 
-/** Один быстрый проход по плоским массивам: пересборка 1:1 к экрану после остановки жеста. */
+/**
+ * Фоновая пересборка 1:1 с пакетным drawLines, вертикальным отсечением
+ * и мгновенной отменой при новом жесте пользователя.
+ */
 private fun buildViewportVectorLayer(
     prepared: PreparedArcCoords,
     minWeight: Int,
@@ -1284,11 +1440,14 @@ private fun buildViewportVectorLayer(
     panY: Float,
     filterMode: ArcFilterMode,
     bookFilter: Int?,
-    threshold: Float
-): CachedViewportLayer {
-    val scaleFactor = min(1f, min(1680f / screenW.toFloat(), 2200f / screenH.toFloat()))
+    threshold: Float,
+    isCancelled: () -> Boolean
+): CachedViewportLayer? {
+    val scaleFactor = min(1f, min(1600f / screenW.toFloat(), 2100f / screenH.toFloat()))
     val bmpW = (screenW * scaleFactor).roundToInt().coerceAtLeast(100)
     val bmpH = (screenH * scaleFactor).roundToInt().coerceAtLeast(100)
+    val bmpWf = bmpW.toFloat()
+    val bmpHf = bmpH.toFloat()
 
     val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bitmap)
@@ -1298,42 +1457,52 @@ private fun buildViewportVectorLayer(
     val padX = w * 0.03f
     val usableW = (w - 2f * padX).coerceAtLeast(1f)
     val horizonY = h * 0.50f
-    val maxArcHeight = (h * 0.42f).coerceAtLeast(80f) * min(zoom, 8f) * scaleFactor
+    val maxV = (h * 0.42f).coerceAtLeast(80f) * min(zoom, 4.5f) * scaleFactor
     val screenHorizonY = ((horizonY - h * 0.5f) * zoom + h * 0.5f + panY) * scaleFactor
     val maxHistHeight = (h * 0.34f).coerceAtLeast(45f) * scaleFactor
     val halfW = w * 0.5f
     val bmpScale = usableW * zoom * scaleFactor
     val bmpOrigin = ((padX - halfW) * zoom + halfW + panX) * scaleFactor
 
-    val drawCap = if (prepared.isDemo) prepared.count else 18_000
-    val binCount = (bmpW / 2.5f).roundToInt().coerceIn(220, 520)
+    val drawCap = when {
+        prepared.isDemo -> prepared.count
+        zoom >= 10f -> 6_500
+        zoom >= 4f -> 10_000
+        else -> 16_000
+    }
+    val segCap = if (zoom >= 10f) 10 else 12
+    val binCount = (bmpW / 2.6f).roundToInt().coerceIn(220, 480)
     val bins = FloatArray(binCount)
     val binIsNt = BooleanArray(binCount)
     val ntBoundary = prepared.bookStartX[51]
+    val binScale = (binCount - 1) / bmpWf
 
     val baseAlpha = when {
-        prepared.isDemo -> 200f
-        zoom >= 8f -> 78f
-        zoom >= 3.5f -> 46f
-        else -> 28f
+        prepared.isDemo -> 195f
+        zoom >= 10f -> 76f
+        zoom >= 4f -> 52f
+        else -> 32f
     }
-
+    val bucketColors = IntArray(BUCKET_COUNT) { idx ->
+        (baseAlpha.toInt().coerceIn(18, 235) shl 24) or BUCKET_BASE_RGB[idx]
+    }
     val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
         strokeWidth = when {
             prepared.isDemo -> 2.8f * scaleFactor
-            zoom >= 5f -> 1.6f * scaleFactor
-            else -> 1.25f * scaleFactor
+            zoom >= 6f -> 1.45f * scaleFactor
+            else -> 1.2f * scaleFactor
         }
     }
-    val rect = RectF()
-    val segPath = AndroidPath()
-    val bmpWf = bmpW.toFloat()
-    val giantThreshold = bmpWf * 2.2f
-    val binScale = (binCount - 1) / bmpWf
+    val batch = LineBucketBatch(floatsPerBucket = 16_384)
     var drawn = 0
 
     for (i in 0 until prepared.count) {
+        if ((i and 255) == 0 && isCancelled()) {
+            bitmap.recycle()
+            return null
+        }
         if (prepared.weights[i] < minWeight && !prepared.isDemo) break
         if (!matchesFilterFast(prepared.book1[i].toInt(), prepared.book2[i].toInt(), filterMode, bookFilter)) continue
 
@@ -1341,7 +1510,7 @@ private fun buildViewportVectorLayer(
         val nx2 = prepared.maxX[i]
         val left = bmpOrigin + nx1 * bmpScale
         val right = bmpOrigin + nx2 * bmpScale
-        if (right < -20f || left > bmpWf + 20f) continue
+        if (right < -16f || left > bmpWf + 16f) continue
 
         val inc = prepared.boost[i]
         if (left >= 0f && left <= bmpWf) {
@@ -1358,58 +1527,47 @@ private fun buildViewportVectorLayer(
         if (drawn >= drawCap) continue
         val r = (right - left) * 0.5f
         if (r < 0.8f) continue
-        val ry = min(r, maxArcHeight)
-
-        val alpha = (baseAlpha * inc).toInt().coerceIn(14, 240)
-        arcPaint.color = (alpha shl 24) or (prepared.rgb[i] and 0x00FFFFFF)
-
-        if (r <= giantThreshold) {
-            rect.set(left, screenHorizonY - ry, right, screenHorizonY + ry)
-            canvas.drawArc(rect, 0f, 180f, false, arcPaint)
-        } else {
-            val cx = (left + right) * 0.5f
-            val xStart = max(left, -16f)
-            val xEnd = min(right, bmpWf + 16f)
-            segPath.reset()
-            val steps = 20
-            val invSteps = 1f / steps
-            for (s in 0..steps) {
-                val x = xStart + (xEnd - xStart) * (s * invSteps)
-                val dx = ((x - cx) / r).coerceIn(-1f, 1f)
-                val y = screenHorizonY + ry * sqrt((1f - dx * dx).coerceAtLeast(0f))
-                if (s == 0) segPath.moveTo(x, y) else segPath.lineTo(x, y)
-            }
-            canvas.drawPath(segPath, arcPaint)
-        }
+        val ry = min(r, maxV)
+        val spanVisible = (min(right, bmpWf) - max(left, 0f)).coerceAtLeast(10f)
+        val segs = (spanVisible / 80f).roundToInt().coerceIn(5, segCap)
+        val bIdx = prepared.bucket[i].toInt()
+        batch.emitArc(bIdx, left, right, screenHorizonY, ry, bmpWf, bmpHf, segs, canvas, arcPaint, bucketColors[bIdx])
         drawn++
     }
+    if (isCancelled()) {
+        bitmap.recycle()
+        return null
+    }
+    batch.flushAll(canvas, arcPaint, bucketColors)
 
-    var maxBin = 1f
-    for (v in bins) if (v > maxBin) maxBin = v
-    val invMaxBin = 1f / maxBin
-    val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = max(1.3f, bmpWf / binCount * 1.1f)
-        strokeCap = Paint.Cap.ROUND
-    }
-    val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = max(3.2f, bmpWf / binCount * 2.2f)
-        strokeCap = Paint.Cap.ROUND
-    }
-    for (b in 0 until binCount) {
-        val raw = bins[b]
-        if (raw <= 0f) continue
-        val normH = sqrt(raw * invMaxBin)
-        val hPx = normH * maxHistHeight
-        val x = (b.toFloat() / (binCount - 1)) * bmpWf
-        val coreColor = if (binIsNt[b]) {
-            lerp(Color(0xFF42C5FF), Color(0xFFFFD8A8), normH * 0.7f)
-        } else {
-            lerp(Color(0xFF7B6CFF), Color(0xFF66E6FF), normH * 0.75f)
+    if (screenHorizonY > -20f && screenHorizonY < bmpHf + maxHistHeight + 20f) {
+        var maxBin = 1f
+        for (v in bins) if (v > maxBin) maxBin = v
+        val invMaxBin = 1f / maxBin
+        val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            strokeWidth = max(1.3f, bmpWf / binCount * 1.1f)
+            strokeCap = Paint.Cap.ROUND
         }
-        glowPaint.color = coreColor.copy(alpha = 0.24f * normH + 0.08f).toArgb()
-        barPaint.color = coreColor.copy(alpha = 0.58f + 0.40f * normH).toArgb()
-        canvas.drawLine(x, screenHorizonY, x, screenHorizonY - hPx, glowPaint)
-        canvas.drawLine(x, screenHorizonY, x, screenHorizonY - hPx, barPaint)
+        val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            strokeWidth = max(3.2f, bmpWf / binCount * 2.2f)
+            strokeCap = Paint.Cap.ROUND
+        }
+        for (b in 0 until binCount) {
+            val raw = bins[b]
+            if (raw <= 0f) continue
+            val normH = sqrt(raw * invMaxBin)
+            val hPx = normH * maxHistHeight
+            val x = (b.toFloat() / (binCount - 1)) * bmpWf
+            val coreColor = if (binIsNt[b]) {
+                lerp(Color(0xFF42C5FF), Color(0xFFFFD8A8), normH * 0.7f)
+            } else {
+                lerp(Color(0xFF7B6CFF), Color(0xFF66E6FF), normH * 0.75f)
+            }
+            glowPaint.color = coreColor.copy(alpha = 0.24f * normH + 0.08f).toArgb()
+            barPaint.color = coreColor.copy(alpha = 0.58f + 0.40f * normH).toArgb()
+            canvas.drawLine(x, screenHorizonY, x, screenHorizonY - hPx, glowPaint)
+            canvas.drawLine(x, screenHorizonY, x, screenHorizonY - hPx, barPaint)
+        }
     }
 
     return CachedViewportLayer(
