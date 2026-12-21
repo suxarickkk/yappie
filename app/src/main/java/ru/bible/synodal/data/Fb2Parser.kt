@@ -67,13 +67,15 @@ class Fb2Parser {
     )
     private val INLINE_TOKEN_REGEX = Regex("""\u0001(\d{1,3})\u0002""")
     private val MULTI_SPACE_REGEX = Regex("""[ \t\r\u00A0]+""")
+    private val INVISIBLE_CHARS_REGEX = Regex("""[\u00AD\u200B-\u200D\uFEFF]""")
     private val BOOK_HINT_WORDS = listOf(
-        "книга", "послание", "евангелие", "деяния", "откровение", "апокалипсис",
+        "книга", "послание", "евангелие", "деяния", "откровение", "апокалипсис", "пророка",
         "бытие", "исход", "левит", "числа", "второзаконие", "навин", "судей",
         "руфь", "царств", "паралипоменон", "ездр", "нееми", "товит", "иудиф",
         "есфир", "иов", "псалтир", "псалтыр", "псалмов", "притч", "екклесиаст",
-        "экклесиаст", "песнь песн", "премудрост", "сирах", "исаи", "иереми",
-        "плач", "варух", "иезекиил", "даниил", "оси", "иоил", "амос", "авди",
+        "экклесиаст", "песнь песн", "премудрост", "сирах",
+        "исаи", "исай", "исая", "иереми", "иеремь",
+        "плач", "варух", "иезекиил", "иезекил", "даниил", "оси", "иоил", "амос", "авди",
         "ион", "михе", "наум", "аввакум", "софони", "агге", "захари", "малахи",
         "маккавейск", "матфе", "марка", "луки", "иоанна", "иакова", "петра",
         "иуды", "римлянам", "коринфянам", "галатам", "ефесянам", "филиппийцам",
@@ -109,6 +111,7 @@ class Fb2Parser {
         var inSubtitle = false
         var inPoem = false
         var inNoteLinkDepth = 0
+        var inCodeDepth = 0
         var inParagraph = false
         var paragraphIsPoetry = false
 
@@ -139,6 +142,14 @@ class Fb2Parser {
             }
         }
 
+        fun switchToBook(book: BookInfo) {
+            currentBookId = book.id
+            currentBookName = book.name
+            currentChapter = if (book.isSingleChapter) 1 else 0
+            currentVerse = 0
+            reportProgress(force = true)
+        }
+
         fun appendVerse(verseNum: Int, rawText: String, isPoetry: Boolean) {
             val bookId = currentBookId ?: return
             if (currentChapter <= 0) currentChapter = 1
@@ -155,18 +166,22 @@ class Fb2Parser {
             if (text.isEmpty()) return
             if (BibleBooks.isSectionGroupHeader(text)) return
 
-            val lower = text.lowercase()
-            val hasBookHint = BOOK_HINT_WORDS.any { lower.contains(it) } &&
-                !lower.startsWith("псалом ")
+            val normForHint = BibleBooks.normalizeTitle(text)
+            val hasBookHint = BOOK_HINT_WORDS.any { normForHint.contains(it) } &&
+                !normForHint.startsWith("псалом ")
 
             if (!isSubtitle && hasBookHint) {
                 val book = BibleBooks.findBookByTitle(text)
                 if (book != null) {
-                    currentBookId = book.id
-                    currentBookName = book.name
-                    currentChapter = if (book.isSingleChapter) 1 else 0
-                    currentVerse = 0
-                    reportProgress(force = true)
+                    switchToBook(book)
+                    return
+                }
+            }
+
+            if (isSubtitle) {
+                val exactBook = BibleBooks.findExactBookByTitle(text, minLen = 5)
+                if (exactBook != null && exactBook.id != currentBookId) {
+                    switchToBook(exactBook)
                     return
                 }
             }
@@ -181,23 +196,18 @@ class Fb2Parser {
             if (!isSubtitle) {
                 val book = BibleBooks.findBookByTitle(text)
                 if (book != null) {
-                    currentBookId = book.id
-                    currentBookName = book.name
-                    currentChapter = if (book.isSingleChapter) 1 else 0
-                    currentVerse = 0
-                    reportProgress(force = true)
+                    switchToBook(book)
                 }
             }
         }
 
         fun processParagraph(rawBuffer: String, isPoetry: Boolean) {
-            if (currentBookId == null) return
             val trimmed = rawBuffer.trim()
             if (trimmed.isEmpty()) return
 
-            // Проверяем, содержит ли абзац встроенные маркеры стихов (<sup>/<strong>/<v>)
             val markers = INLINE_TOKEN_REGEX.findAll(trimmed).toList()
             if (markers.isNotEmpty()) {
+                if (currentBookId == null) return
                 val beforeFirst = cleanText(trimmed.substring(0, markers.first().range.first))
                 if (beforeFirst.isNotEmpty() && currentVerse > 0 && currentChapter > 0) {
                     appendVerse(currentVerse, beforeFirst, isPoetry)
@@ -219,17 +229,32 @@ class Fb2Parser {
             val plain = cleanText(trimmed)
             if (plain.isEmpty()) return
 
-            // Случай: внутри книги строка оказалась названием главы ("Глава 2", "Псалом 22")
+            // Пропускаем строки оглавления вида "[Быт.] Бытие" пока не начата настоящая книга
+            if (currentBookId == null && plain.startsWith("[") && plain.length < 70) {
+                return
+            }
+
+            if (plain.length in 10..70 && !plain.endsWith(",") && !plain.startsWith("[")) {
+                val exactBook = BibleBooks.findExactBookByTitle(plain, minLen = 8)
+                if (exactBook != null && exactBook.id != currentBookId) {
+                    switchToBook(exactBook)
+                    return
+                }
+            }
+
+            if (currentBookId == null) return
+
             if (plain.length <= 25) {
                 val ch = extractChapterNumber(plain)
-                if (ch != null && (ch == currentChapter + 1 || currentChapter == 0 || plain.lowercase().contains("глава") || plain.lowercase().contains("псалом"))) {
+                if (ch != null && (ch == currentChapter + 1 || currentChapter == 0 ||
+                        plain.lowercase().contains("глава") || plain.lowercase().contains("псалом"))
+                ) {
                     currentChapter = ch
                     currentVerse = 0
                     return
                 }
             }
 
-            // Случай: номер стиха с точкой/скобкой: "1. В начале..." или "[1] В начале..."
             val punctMatch = LEADING_VERSE_PUNCT_REGEX.matchEntire(plain)
             if (punctMatch != null) {
                 val vNum = (punctMatch.groupValues[1].ifEmpty { punctMatch.groupValues[2] }).toIntOrNull()
@@ -240,7 +265,6 @@ class Fb2Parser {
                 }
             }
 
-            // Случай: номер стиха через пробел: "1 В начале..."
             val spaceMatch = LEADING_VERSE_SPACE_REGEX.matchEntire(plain)
             if (spaceMatch != null) {
                 val vNum = spaceMatch.groupValues[1].toIntOrNull()
@@ -251,7 +275,6 @@ class Fb2Parser {
                 }
             }
 
-            // Продолжение предыдущего стиха (например, следующая строка <poem>/<stanza>)
             if (currentVerse > 0 && currentChapter > 0) {
                 appendVerse(currentVerse, plain, isPoetry)
             }
@@ -304,6 +327,9 @@ class Fb2Parser {
                         "poem" -> {
                             if (inBody && skipBodyDepth == 0) inPoem = true
                         }
+                        "code" -> {
+                            if (inBody && skipBodyDepth == 0) inCodeDepth++
+                        }
                         "a" -> {
                             if (inBody && skipBodyDepth == 0) {
                                 val typeAttr = parser.getAttributeValue(null, "type")?.lowercase() ?: ""
@@ -319,7 +345,9 @@ class Fb2Parser {
                             if (inBody && skipBodyDepth == 0 && !inDescription) {
                                 if (inTitle) {
                                     if (titleBuf.isNotEmpty()) titleBuf.append(' ')
-                                } else if (!inSubtitle) {
+                                } else if (inSubtitle) {
+                                    if (subtitleBuf.isNotEmpty()) subtitleBuf.append(' ')
+                                } else {
                                     inParagraph = true
                                     paragraphIsPoetry = inPoem
                                     paraBuf.setLength(0)
@@ -331,11 +359,9 @@ class Fb2Parser {
                         "v" -> {
                             if (inBody && skipBodyDepth == 0 && !inDescription) {
                                 if (inParagraph) {
-                                    // Встроенный тег <v>1</v> внутри <p>
                                     inlineTagNames.addLast("v")
                                     inlineStack.addLast(StringBuilder())
                                 } else {
-                                    // Строка стиха внутри <poem>/<stanza>
                                     inParagraph = true
                                     paragraphIsPoetry = true
                                     paraBuf.setLength(0)
@@ -345,7 +371,7 @@ class Fb2Parser {
                             }
                         }
                         "sup", "strong", "emphasis" -> {
-                            if (inParagraph && inNoteLinkDepth == 0 && !inTitle && !inSubtitle) {
+                            if (inParagraph && inNoteLinkDepth == 0 && inCodeDepth == 0 && !inTitle && !inSubtitle) {
                                 inlineTagNames.addLast(tag)
                                 inlineStack.addLast(StringBuilder())
                             }
@@ -357,7 +383,7 @@ class Fb2Parser {
                 }
 
                 XmlPullParser.TEXT -> {
-                    if (inBody && skipBodyDepth == 0 && !inDescription && inNoteLinkDepth == 0) {
+                    if (inBody && skipBodyDepth == 0 && !inDescription && inNoteLinkDepth == 0 && inCodeDepth == 0) {
                         val txt = parser.text ?: ""
                         if (txt.isNotEmpty()) appendInlineText(txt)
                     }
@@ -373,6 +399,9 @@ class Fb2Parser {
                             } else {
                                 inBody = false
                             }
+                        }
+                        "code" -> {
+                            if (inCodeDepth > 0) inCodeDepth--
                         }
                         "a" -> {
                             if (inNoteLinkDepth > 0) inNoteLinkDepth--
@@ -427,9 +456,10 @@ class Fb2Parser {
                         "p" -> {
                             if (inTitle) {
                                 titleBuf.append(' ')
+                            } else if (inSubtitle) {
+                                subtitleBuf.append(' ')
                             } else if (inParagraph) {
                                 inParagraph = false
-                                // Сбрасываем незакрытые inline-буферы на случай кривого XML
                                 while (inlineStack.isNotEmpty()) {
                                     paraBuf.append(inlineStack.removeFirst())
                                 }
@@ -449,7 +479,6 @@ class Fb2Parser {
             event = parser.next()
         }
 
-        // Объединяем многострочные стихи (например <poem>/<stanza>) и сортируем строго по канону
         onProgress(99, "Сохранение в базу…", collected.size)
         val merged = LinkedHashMap<Int, RawVerse>(collected.size)
         for (rv in collected) {
@@ -548,11 +577,11 @@ class Fb2Parser {
     private fun cleanText(raw: String): String =
         raw.replace(MARKER_OPEN.toString(), "")
             .replace(MARKER_CLOSE.toString(), "")
+            .replace(INVISIBLE_CHARS_REGEX, "")
             .replace('\n', ' ')
             .replace(MULTI_SPACE_REGEX, " ")
             .trim()
 
-    /** Автоопределение кодировки FB2: BOM + заголовок <?xml ... encoding="..."?> (UTF-8 / windows-1251). */
     private fun detectCharset(stream: BufferedInputStream): Charset {
         val header = ByteArray(512)
         stream.mark(header.size)
@@ -560,7 +589,6 @@ class Fb2Parser {
         stream.reset()
         if (read <= 0) return Charsets.UTF_8
 
-        // Проверка BOM
         if (read >= 3 &&
             header[0] == 0xEF.toByte() &&
             header[1] == 0xBB.toByte() &&
