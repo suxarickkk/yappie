@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Библия">
+  <meta name="format-detection" content="telephone=no">
+  <meta name="theme-color" content="#0D1018" id="meta-theme-color">
+  <title>Библия — Синодальный перевод</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <!-- Экран загрузки / индексации -->
+  <div id="loading-screen" class="loading-screen">
+    <div class="loading-card">
+      <div class="loading-logo">Библия</div>
+      <div class="loading-desc">Оффлайн-чтение и интерактивная карта перекрёстных ссылок</div>
+      <div class="progress-track">
+        <div id="loading-bar" class="progress-fill" style="width: 5%"></div>
+      </div>
+      <div class="loading-meta">
+        <span id="loading-status">Загрузка текста…</span>
+        <span id="loading-sub"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Основное приложение -->
+  <div id="app" class="app hidden">
+    <!-- 1. ЧТЕНИЕ -->
+    <section id="screen-read" class="screen active">
+      <header id="reader-topbar" class="topbar clickable" role="button" tabindex="0">
+        <div class="topbar-main">
+          <div id="reader-title" class="topbar-title">Бытие 1</div>
+          <div id="reader-subtitle" class="topbar-sub">Ветхий Завет • стих 1</div>
+        </div>
+        <span class="pill-btn">Сменить</span>
+      </header>
+
+      <div id="reader-viewport" class="reader-viewport">
+        <div id="reader-spacer" class="reader-spacer">
+          <div id="reader-items" class="reader-items"></div>
+        </div>
+      </div>
+
+      <button id="back-jump-btn" class="fab-back hidden" type="button">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>
+        <span id="back-jump-label">Назад</span>
+      </button>
+    </section>
+
+    <!-- 2. КАРТА СВЯЗЕЙ -->
+    <section id="screen-map" class="screen map-screen">
+      <canvas id="arc-canvas" class="arc-canvas"></canvas>
+
+      <div class="map-hud-top">
+        <div class="map-header-row">
+          <div>
+            <div class="map-title">Карта связей</div>
+            <div id="map-stats" class="map-stats">Загрузка…</div>
+          </div>
+          <div class="map-actions">
+            <button id="map-reset-btn" class="icon-btn hidden" type="button" aria-label="Сбросить масштаб">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/></svg>
+            </button>
+            <button id="map-threshold-btn" class="icon-btn" type="button" aria-label="Порог плотности">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="chip-row">
+          <button class="chip map-chip active" data-mode="ALL" type="button">Все</button>
+          <button class="chip map-chip" data-mode="OT_NT" type="button">ВЗ ↔ НЗ</button>
+          <button class="chip map-chip" data-mode="OT_OT" type="button">ВЗ ↔ ВЗ</button>
+          <button class="chip map-chip" data-mode="NT_NT" type="button">НЗ ↔ НЗ</button>
+          <button id="map-book-btn" class="chip map-chip-book" type="button">Книги</button>
+        </div>
+
+        <div id="map-threshold-panel" class="map-threshold-panel hidden">
+          <div class="slider-head">
+            <span>Порог плотности (фильтр по весу)</span>
+            <span id="map-threshold-val" class="accent-text">25%</span>
+          </div>
+          <input id="map-threshold-slider" class="range-input" type="range" min="0" max="100" value="25">
+        </div>
+      </div>
+
+      <div id="map-hint" class="map-hint">
+        <span>✦</span> Нажмите на шкалу • Щипок — зум до 30× • Двойной тап
+      </div>
+
+      <div id="map-callout" class="map-callout hidden">
+        <div class="callout-head">
+          <div id="map-callout-title" class="callout-title">Бытие 1:1</div>
+          <span id="map-callout-count" class="callout-count">0 связей</span>
+          <button id="map-callout-close" class="icon-btn small" type="button" aria-label="Закрыть">✕</button>
+        </div>
+        <div id="map-callout-text" class="callout-text"></div>
+        <div class="callout-bar">
+          <span>Нажмите на связь для перелёта по дуге:</span>
+          <button id="map-callout-open" class="btn-primary small" type="button">Открыть</button>
+        </div>
+        <div id="map-callout-list" class="callout-list"></div>
+      </div>
+    </section>
+
+    <!-- 3. ОГЛАВЛЕНИЕ -->
+    <section id="screen-toc" class="screen">
+      <header class="topbar">
+        <button id="toc-back-btn" class="icon-btn hidden" type="button" aria-label="Назад">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>
+        </button>
+        <div class="topbar-main">
+          <div id="toc-title" class="topbar-title">Оглавление</div>
+          <div id="toc-subtitle" class="topbar-sub">Всего книг: 0</div>
+        </div>
+      </header>
+
+      <div id="toc-sections" class="chip-row padded">
+        <button class="chip active" data-toc="OT_CANON" type="button">ВЗ (канон.)</button>
+        <button class="chip" data-toc="OT_NONCANON" type="button">Неканон.</button>
+        <button class="chip" data-toc="NT" type="button">Новый Завет</button>
+      </div>
+
+      <div id="toc-action-bar" class="toc-action-bar hidden">
+        <span id="toc-action-label" class="muted-text"></span>
+        <button id="toc-action-btn" class="btn-outline small" type="button">Открыть</button>
+      </div>
+
+      <div id="toc-body" class="scroll-body"></div>
+    </section>
+
+    <!-- 4. ПОИСК -->
+    <section id="screen-search" class="screen">
+      <header class="topbar stacked">
+        <div class="topbar-title">Поиск</div>
+        <div class="search-box">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="search-input" type="search" inputmode="search" placeholder="Слово, фраза или ссылка (напр. Ин 3:16)" autocomplete="off" autocorrect="off" spellcheck="false">
+          <button id="search-clear-btn" class="icon-btn small hidden" type="button" aria-label="Очистить">✕</button>
+        </div>
+        <div class="chip-row">
+          <button class="chip active" data-search-filter="ALL" type="button">Все книги</button>
+          <button class="chip" data-search-filter="OT" type="button">Ветхий Завет</button>
+          <button class="chip" data-search-filter="NT" type="button">Новый Завет</button>
+          <button id="search-book-btn" class="chip" type="button">Выбрать книгу</button>
+        </div>
+      </header>
+      <div id="search-results" class="scroll-body"></div>
+    </section>
+
+    <!-- 5. ЕЩЁ -->
+    <section id="screen-more" class="screen">
+      <header class="topbar stacked">
+        <div class="topbar-title">Ещё</div>
+        <div class="chip-row">
+          <button class="chip active" data-more="bookmarks" type="button">Закладки</button>
+          <button class="chip" data-more="notes" type="button">Заметки</button>
+          <button class="chip" data-more="history" type="button">История</button>
+          <button class="chip" data-more="settings" type="button">Настройки</button>
+        </div>
+      </header>
+      <div id="more-body" class="scroll-body"></div>
+    </section>
+
+    <!-- Нижняя панель навигации -->
+    <nav id="bottom-nav" class="bottom-nav">
+      <button class="nav-btn active" data-tab="read" type="button">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5.5C4.5 4.2 8.2 4.2 12 6c3.8-1.8 7.5-1.8 10-.5V19c-2.5-1.3-6.2-1.3-10 .5-3.8-1.8-7.5-1.8-10-.5Z"/><path d="M12 6v13.5"/></svg>
+        <span>Чтение</span>
+      </button>
+      <button class="nav-btn" data-tab="map" type="button">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="2.6"/><circle cx="5" cy="7" r="1.8"/><circle cx="19" cy="7" r="1.8"/><circle cx="5.5" cy="17.5" r="1.8"/><circle cx="18.5" cy="17.5" r="1.8"/><path d="m10 10.6-3.5-2.5M14 10.6l3.5-2.5M10.1 13.6l-3.2 2.8M13.9 13.6l3.2 2.8"/></svg>
+        <span>Карта</span>
+      </button>
+      <button class="nav-btn" data-tab="toc" type="button">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+        <span>Оглавление</span>
+      </button>
+      <button class="nav-btn" data-tab="search" type="button">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <span>Поиск</span>
+      </button>
+      <button class="nav-btn" data-tab="more" type="button">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+        <span>Ещё</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Затемнение для нижних карточек -->
+  <div id="sheet-backdrop" class="sheet-backdrop hidden"></div>
+
+  <!-- Карточка цепочек перекрёстных ссылок (А -> Б -> В) -->
+  <div id="ref-sheet" class="bottom-sheet hidden" role="dialog">
+    <div class="sheet-handle"></div>
+    <div class="sheet-head">
+      <button id="ref-back-btn" class="icon-btn small hidden" type="button" aria-label="Назад">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>
+      </button>
+      <div id="ref-title" class="sheet-title accent-text">Быт 1:1</div>
+      <button id="ref-bookmark-btn" class="icon-btn small" type="button" aria-label="Закладка">☆</button>
+      <button id="ref-close-btn" class="icon-btn small" type="button" aria-label="Закрыть">✕</button>
+    </div>
+    <div id="ref-breadcrumbs" class="breadcrumbs hidden"></div>
+    <div class="ref-verse-card">
+      <div id="ref-verse-text" class="ref-verse-text"></div>
+      <div class="ref-verse-actions">
+        <button id="ref-jump-btn" class="btn-primary small" type="button">Перейти к тексту</button>
+      </div>
+    </div>
+    <div id="ref-count-label" class="section-label">Перекрёстные ссылки</div>
+    <div id="ref-list" class="sheet-scroll"></div>
+  </div>
+
+  <!-- Меню по долгому тапу на стих -->
+  <div id="verse-menu-sheet" class="bottom-sheet hidden" role="dialog">
+    <div class="sheet-handle"></div>
+    <div id="vmenu-title" class="sheet-title accent-text"></div>
+    <div id="vmenu-preview" class="vmenu-preview"></div>
+    <div class="divider"></div>
+    <div id="vmenu-actions" class="vmenu-actions"></div>
+  </div>
+
+  <!-- Выбор цвета и тега закладки -->
+  <div id="bookmark-sheet" class="bottom-sheet hidden" role="dialog">
+    <div class="sheet-handle"></div>
+    <div id="bm-sheet-title" class="sheet-title">Закладка</div>
+    <div class="section-label">Цвет метки</div>
+    <div id="bm-colors" class="color-dots"></div>
+    <input id="bm-tag-input" class="text-input" type="text" placeholder="Тег (необязательно, напр. Утешение)">
+    <div class="dialog-actions">
+      <button id="bm-cancel-btn" class="btn-ghost" type="button">Отмена</button>
+      <button id="bm-save-btn" class="btn-primary" type="button">Сохранить</button>
+    </div>
+  </div>
+
+  <!-- Выбор книги -->
+  <div id="book-picker-sheet" class="bottom-sheet tall hidden" role="dialog">
+    <div class="sheet-handle"></div>
+    <div class="sheet-head">
+      <div id="book-picker-title" class="sheet-title">Выбор книги</div>
+      <button id="book-picker-close" class="icon-btn small" type="button" aria-label="Закрыть">✕</button>
+    </div>
+    <div id="book-picker-list" class="sheet-scroll"></div>
+  </div>
+
+  <!-- Окно заметки -->
+  <div id="note-modal" class="modal-overlay hidden" role="dialog">
+    <div class="modal-card">
+      <div id="note-modal-title" class="sheet-title">Заметка</div>
+      <textarea id="note-textarea" class="note-textarea" rows="5" placeholder="Запишите мысль или комментарий…"></textarea>
+      <div class="dialog-actions">
+        <button id="note-delete-btn" class="btn-danger-text hidden" type="button">Удалить</button>
+        <span class="spacer"></span>
+        <button id="note-cancel-btn" class="btn-ghost" type="button">Отмена</button>
+        <button id="note-save-btn" class="btn-primary" type="button">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Скрытые поля выбора файлов -->
+  <input id="fb2-file-input" type="file" accept=".fb2,.xml,*/*" hidden>
+  <input id="backup-file-input" type="file" accept=".json,application/json" hidden>
+
+  <!-- Уведомления -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="./map.js" defer></script>
+  <script src="./app.js" defer></script>
+</body>
+</html>
